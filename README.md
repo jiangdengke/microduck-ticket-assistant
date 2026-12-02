@@ -5,7 +5,8 @@
 - **HAT 麦克风 + 本地 Silero 神经网络人声检测**：通过 ALSA（`plughw:aic3104`）采集板载右声道（`Mic3R`）16kHz 音频流，自动启用 `aic3104` 硬件高通滤波（`ADC HPF`）消除直流漂移；内置轻量 C++/GGML 版 **Silero VAD v6.2**（单帧耗时 ~1.15ms，自动回退能量 VAD），精准过滤敲键盘、抖动纸张、碰桌等非人声杂音，并在捕获得到有效人声瞬间并行播放 95ms 轻柔提示音“叮”。
 - **关键词语音门控（ASR）**：使用阿里云百炼 `qwen3-omni-flash` 快速转写（~500–800ms），默认命中 `机票 / 登机牌 / 航班 / 登机口 / 查票 / 小鸭` 等关键词才触发拍照，闲聊与环境音静默忽略。
 - **不抢占相机的按需抓拍（`mediad`）**：通过 `ws://127.0.0.1:8443` 临时租约按需唤醒摄像头、经 `/run/mediad/media.sock` 监测自动曝光稳定（上限 2.5s），再从 `http://127.0.0.1:8080/frame` 获取已旋转转正的高清 PNG，不抢占 `/dev/video0`，不破坏官方控制台，平时自动休眠降温。
-- **并行提示 + 阿里云百炼 Agent / 视觉识别**：命中关键词瞬间同时播放启动时已预热缓存的提示音（0ms 延迟）与唤醒相机抓拍，零额外等待；自动路由至 **百炼智能体应用 API**（填 `DASHSCOPE_API_KEY` + `ALIYUN_AGENT_APP_ID`）或 **百炼 `qwen3-vl-plus` 视觉模型**（仅填 `DASHSCOPE_API_KEY`），提取乘机人、航班号、起降机场、登机口、登机时间与座位号。
+- **并行提示 + 阿里云百炼 Agent / 视觉识别**：命中关键词瞬间同时播放启动时已预热缓存的提示音（0ms 延迟）与唤醒相机抓拍，零额外等待；自动路由至 **百炼智能体应用 API**（填 `DASHSCOPE_API_KEY` + `ALIYUN_AGENT_APP_ID`）或 **百炼 `qwen3-vl-plus` 视觉模型**（仅填 `DASHSCOPE_API_KEY`），识别机票后以「尊敬的 XX 旅客您好」播报航班号、航站楼、登机口与登机时间（默认隐藏行程起降地与座位号保护隐私）。
+- **休息室到登机口精准测距（确定性本地查表）**：内置 **V17 国内休息室**测距表（28 个登机口 `401–424 / 926–929` 与 5 个周边地标，零大模型幻觉、支持直接读取 `.xlsx` 替换），识别出登机口后自动追加精确步行米数与预计步行分钟数。
 - **TTS 语音合成 + HAT 扬声器播报（带回声抑制）**：默认接入免费免密的 `edge-tts`（`zh-CN-XiaoxiaoNeural`），通过系统预装 `gst-launch-1.0` (`mpg123audiodec`) 解码后经 `aplay -D plughw:aic3104` 播报；同时预留阿里云百炼 DashScope CosyVoice TTS 插件。播报期间自动暂停 VAD 并重置神经网络状态，避免自说自听。
 
 ---
@@ -183,6 +184,8 @@ ssh radxa@192.168.50.154 "journalctl -u ticket-assistant -n 50 --no-pager"
 | `voice_ack_cue_volume` | `0.12` | 提示音音量（建议 `0.05`–`0.30`） |
 | `camera.ae_settle_limit_s` | `2.5` | 相机冷启动曝光稳定等待上限（秒） |
 | `asr.keyword_required` | `true` | 是否启用关键词门控（`false` 时任意人声直接触发拍照） |
+| `lounge.current_lounge` | `"V17"` | 当前休息室 ID（内置 V17 国内休息室 28 个登机口测距表） |
+| `lounge.walk_speed_m_per_min` | `75.0` | 步行时间估算速度（米/分钟） |
 | `tts.provider` | `"edge"` | `"edge"`（免密）或 `"aliyun"`（DashScope CosyVoice，需安装 `dashscope`） |
 
 ---

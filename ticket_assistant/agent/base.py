@@ -42,23 +42,30 @@ class FlightTicketInfo:
         return bool(self.flight_number or self.gate or self.seat or self.departure_city or self.arrival_city)
 
     def to_speech_text(self) -> str:
-        """Render a concise, natural Chinese spoken announcement from structured fields."""
+        """Render a concise, natural Chinese spoken announcement (omitting route and seat for privacy)."""
+        if not self.has_key_info() and not self.passenger_name:
+            return "未从画面中识别到清晰的机票信息，请将登机牌正对摄像头后再试。"
+
         parts: list[str] = []
         if self.passenger_name:
-            parts.append(f"{self.passenger_name}您好")
-        flight_desc = "".join(x for x in (self.airline, self.flight_number) if x)
+            parts.append(f"尊敬的{self.passenger_name}旅客您好")
+        else:
+            parts.append("尊敬的旅客您好")
+
+        airline = self.airline.strip()
+        flight_no = self.flight_number.strip()
+        if airline and flight_no:
+            if flight_no.upper().startswith(airline.upper()):
+                flight_desc = flight_no
+            elif airline[-1].isascii() and airline[-1].isalnum() and flight_no[0].isascii() and flight_no[0].isalnum():
+                flight_desc = f"{airline} {flight_no}"
+            else:
+                flight_desc = f"{airline}{flight_no}"
+        else:
+            flight_desc = flight_no or airline
+
         if flight_desc:
             parts.append(f"您乘坐的是{flight_desc}航班")
-
-        dep = self.departure_airport or self.departure_city or self.departure_code
-        arr = self.arrival_airport or self.arrival_city or self.arrival_code
-        if dep and arr:
-            parts.append(f"从{dep}飞往{arr}")
-        elif arr:
-            parts.append(f"飞往{arr}")
-
-        if self.flight_date:
-            parts.append(f"航班日期{self.flight_date}")
         if self.terminal:
             parts.append(f"{self.terminal}航站楼")
         if self.gate:
@@ -67,11 +74,7 @@ class FlightTicketInfo:
             parts.append(f"登机时间{self.boarding_time}")
         elif self.departure_time:
             parts.append(f"起飞时间{self.departure_time}")
-        if self.seat:
-            parts.append(f"座位号{self.seat}")
 
-        if not parts:
-            return "未从画面中识别到清晰的机票信息，请将登机牌正对摄像头后再试。"
         return "，".join(parts) + "。"
 
 

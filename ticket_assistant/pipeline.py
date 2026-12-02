@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from .agent import (
+    FlightTicketInfo,
     TicketRecognitionRequest,
     TicketRecognitionResult,
     TicketRecognizer,
@@ -25,6 +26,7 @@ from .hardware import (
     SpeechSegment,
     build_soft_ack_tone_pcm16,
 )
+from .lounge import LoungeDistanceCatalog, extract_gate_from_text
 from .tts import TTSEngine, build_tts_engine
 
 logger = logging.getLogger(__name__)
@@ -90,6 +92,15 @@ class TicketAssistantPipeline:
         self.recognizer = recognizer or build_ticket_recognizer(config.agent)
         self.asr = asr if asr is not None else build_asr_engine(config.asr)
         self.tts = tts or build_tts_engine(config.tts)
+        self.lounge_catalog: LoungeDistanceCatalog | None = (
+            LoungeDistanceCatalog.from_file(
+                config.lounge.data_path or None,
+                current_lounge=config.lounge.current_lounge,
+                walk_speed_m_per_min=config.lounge.walk_speed_m_per_min,
+            )
+            if config.lounge.enabled
+            else None
+        )
 
         self._state_lock = threading.Lock()
         self._state = PipelineState()
@@ -200,6 +211,12 @@ class TicketAssistantPipeline:
                 "last_transcript_at": round(last_transcript_at, 3) if last_transcript_at else None,
             },
             "tts": {"provider": self.tts.name},
+            "lounge": {
+                "enabled": self.lounge_catalog is not None,
+                "current_lounge": self.lounge_catalog.current_lounge if self.lounge_catalog else "disabled",
+                "lounges": self.lounge_catalog.lounge_ids if self.lounge_catalog else [],
+                "gate_count": self.lounge_catalog.gate_count if self.lounge_catalog else 0,
+            },
             "config": self.config.to_dict(),
         }
 
@@ -304,7 +321,7 @@ class TicketAssistantPipeline:
                 metadata={"demo": demo},
             )
             result = self.recognizer.recognize(request)
-            spoken_text = result.resolved_speech_text()
+            spoken_text = self._enrich_with_lounge_distance(result)
 
             # Ensure initial announcement finished before speaking the final ticket result
             if announce_thread is not None:
@@ -346,6 +363,43 @@ class TicketAssistantPipeline:
             raise
         finally:
             self._busy_lock.release()
+
+    def _enrich_with_lounge_distance(self, result: TicketRecognitionResult) -> str:
+        """Append exact lounge-to-gate walking distance & time when the gate matches our catalog."""
+        base_speech = result.resolved_speech_text()
+        if not result.recognized or self.lounge_catalog is None:
+            return base_speech
+
+        raw_gate = (result.ticket.gate if result.ticket else "") or extract_gate_from_text(base_speech)
+        if not raw_gate:
+            return base_speech
+
+        info = self.lounge_catalog.lookup_gate(raw_gate)
+        if info is None:
+            return base_speech
+
+        if result.ticket is None:
+            result.ticket = FlightTicketInfo(gate=info.target)
+        result.ticket.extra["lounge_distance"] = info.to_dict()
+        logger.info(
+            "已附加休息室测距信息: %s -> %s (%d米, 约%d分钟)",
+            info.spoken_lounge_name,
+            info.target,
+            info.distance_m,
+            info.walk_minutes,
+        )
+
+        # Avoid duplicating if the upstream agent already spoke exact lounge meters.
+        if "米" in base_speech and ("休息室" in base_speech or "步行" in base_speech):
+            return base_speech
+
+        clause = self.lounge_catalog.format_for_speech(info)
+        trimmed = base_speech.rstrip()
+        if trimmed and trimmed[-1] not in "。！？.!?":
+            trimmed += "。"
+        enriched = f"{trimmed}{clause}"
+        result.speech_text = enriched
+        return enriched
 
     def _play_voice_ack_cue(self) -> None:
         """Play a very gentle ~95ms chime so the user immediately knows speech was captured."""

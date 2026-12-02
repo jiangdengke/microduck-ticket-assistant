@@ -94,10 +94,16 @@ def parse_agent_output(text: str, *, provider: str, raw_response: dict[str, Any]
             or payload.get("summary")
             or ""
         ).strip()
+        # When structured ticket fields are recognized, always render speech deterministically
+        # from FlightTicketInfo.to_speech_text() so privacy & greeting rules are strictly enforced.
+        if recognized and ticket.has_key_info():
+            final_speech = ticket.to_speech_text()
+        else:
+            final_speech = speech_text or (ticket.to_speech_text() if ticket.has_key_info() else "")
         return TicketRecognitionResult(
             recognized=recognized,
             ticket=ticket if ticket.has_key_info() else None,
-            speech_text=speech_text or (ticket.to_speech_text() if ticket.has_key_info() else ""),
+            speech_text=final_speech,
             provider=provider,
             is_placeholder=False,
             raw_response=raw_response,

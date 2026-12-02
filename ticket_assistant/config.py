@@ -114,11 +114,13 @@ class AgentConfig:
     vl_model: str = "qwen3-vl-plus"       # 未提供 app_id 时使用的百炼视觉模型
     max_images: int = 1                   # 每次上传给百炼的最新清晰帧数（避免大图超时）
     system_prompt: str = (
-        "你是机场机票识别语音助手。请仔细查看图片中的机票、登机牌或行程单，提取关键信息。"
+        "你是机场贵宾休息室机票识别语音助手。请仔细查看图片中的机票、登机牌或行程单，提取关键信息。"
         "优先以纯 JSON 输出（不要额外解释）："
         '{"recognized":true,"passenger_name":"","airline":"","flight_number":"","flight_date":"",'
         '"departure_airport":"","arrival_airport":"","terminal":"","gate":"","boarding_time":"",'
-        '"departure_time":"","seat":"","speech_text":"一句简洁自然的中文口语播报文案"}。'
+        '"departure_time":"","seat":"","speech_text":"播报文案"}。'
+        "播报文案要求：必须以「尊敬的XX旅客您好」开头（无姓名则「尊敬的旅客您好」），"
+        "只播报航班号、航站楼、登机口和登机/起飞时间，严禁播报出发地、到达地（从哪飞哪）和座位号。"
         "如果画面里没有清晰机票或无法辨认，请返回 recognized=false 并在 speech_text 中礼貌提示用户对准机票重试。"
     )
     timeout_s: float = 30.0
@@ -169,6 +171,16 @@ class TTSConfig:
 
 
 @dataclass
+class LoungeConfig:
+    """Airport lounge-to-gate walking distance enrichment configuration."""
+
+    enabled: bool = True
+    current_lounge: str = "V17"       # 当前休息室 ID（默认 V17 国内休息室）
+    data_path: str = ""               # Empty = built-in data/lounge_distances.json (also supports .xlsx)
+    walk_speed_m_per_min: float = 75.0
+
+
+@dataclass
 class ServerConfig:
     """Local HTTP control & inspection server."""
 
@@ -186,6 +198,7 @@ class AppConfig:
     agent: AgentConfig = field(default_factory=AgentConfig)
     asr: ASRConfig = field(default_factory=ASRConfig)
     tts: TTSConfig = field(default_factory=TTSConfig)
+    lounge: LoungeConfig = field(default_factory=LoungeConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
     trigger_cooldown_s: float = 2.0
     announce_before_scan: bool = True
@@ -223,6 +236,7 @@ def load_config(path: str | Path | None = None, *, env_file: str | Path | None =
             ("agent", cfg.agent),
             ("asr", cfg.asr),
             ("tts", cfg.tts),
+            ("lounge", cfg.lounge),
             ("server", cfg.server),
         ):
             section_data = raw.get(section_name)
@@ -279,6 +293,11 @@ def load_config(path: str | Path | None = None, *, env_file: str | Path | None =
     cfg.tts.aliyun_api_key = os.environ.get("ALIYUN_TTS_API_KEY", dashscope_key or cfg.tts.aliyun_api_key)
     cfg.tts.aliyun_model = os.environ.get("ALIYUN_TTS_MODEL", cfg.tts.aliyun_model)
     cfg.tts.aliyun_voice = os.environ.get("ALIYUN_TTS_VOICE", cfg.tts.aliyun_voice)
+
+    cfg.lounge.enabled = _env_bool("LOUNGE_ENABLED", cfg.lounge.enabled)
+    cfg.lounge.current_lounge = os.environ.get("LOUNGE_CURRENT", cfg.lounge.current_lounge)
+    cfg.lounge.data_path = os.environ.get("LOUNGE_DATA_PATH", cfg.lounge.data_path)
+    cfg.lounge.walk_speed_m_per_min = _env_float("LOUNGE_WALK_SPEED", cfg.lounge.walk_speed_m_per_min)
 
     cfg.server.enabled = _env_bool("HTTP_SERVER_ENABLED", cfg.server.enabled)
     cfg.server.host = os.environ.get("HTTP_SERVER_HOST", cfg.server.host)

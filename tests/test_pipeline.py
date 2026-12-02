@@ -226,8 +226,17 @@ class TicketAssistantTests(unittest.TestCase):
             seat="22F",
         )
         text = ticket.to_speech_text()
-        for expected in ("王先生", "南方航空CZ3524", "上海虹桥", "广州白云", "T2航站楼", "登机口B08", "16点10分", "22F"):
+        for expected in ("尊敬的王先生旅客您好", "南方航空CZ3524", "T2航站楼", "登机口B08", "16点10分"):
             self.assertIn(expected, text)
+        for forbidden in ("上海虹桥", "广州白云", "飞往", "22F", "座位"):
+            self.assertNotIn(forbidden, text)
+
+        # Airline prefix already present in flight_number should not be duplicated
+        dup = FlightTicketInfo(passenger_name="JOHN DOE", airline="AC", flight_number="AC 2505", gate="H22", boarding_time="07:45")
+        dup_text = dup.to_speech_text()
+        self.assertIn("尊敬的JOHN DOE旅客您好", dup_text)
+        self.assertIn("您乘坐的是AC 2505航班", dup_text)
+        self.assertNotIn("ACAC", dup_text)
 
     def test_aliyun_placeholder_and_demo_mode(self) -> None:
         cfg = AppConfig().agent
@@ -256,7 +265,7 @@ class TicketAssistantTests(unittest.TestCase):
             return {
                 "request_id": "req-123",
                 "output": {
-                    "text": '```json\n{"recognized": true, "航班号": "HO1251", "出发机场": "上海浦东", "到达机场": "深圳宝安", "登机口": "D203", "座位号": "11A"}\n```'
+                    "text": '```json\n{"recognized": true, "航班号": "HO1251", "出发机场": "上海浦东", "到达机场": "深圳宝安", "登机口": "D203", "座位号": "11A", "speech_text": "从上海浦东飞往深圳宝安，座位11A"}\n```'
                 },
             }
 
@@ -286,8 +295,11 @@ class TicketAssistantTests(unittest.TestCase):
         self.assertEqual(res.provider, "aliyun_bailian_app")
         self.assertEqual(res.ticket.flight_number, "HO1251")  # type: ignore[union-attr]
         self.assertEqual(res.ticket.gate, "D203")  # type: ignore[union-attr]
+        self.assertIn("尊敬的旅客您好", res.resolved_speech_text())
         self.assertIn("HO1251", res.resolved_speech_text())
         self.assertIn("D203", res.resolved_speech_text())
+        for forbidden in ("上海浦东", "深圳宝安", "11A", "座位"):
+            self.assertNotIn(forbidden, res.resolved_speech_text())
 
     def test_aliyun_qwen_vl_fallback_and_plain_text_reply(self) -> None:
         captured: dict[str, object] = {}
@@ -610,6 +622,80 @@ class TicketAssistantTests(unittest.TestCase):
         self.assertEqual(len(emitted), 1)
         self.assertGreater(emitted[0].duration_s, 0.25)
         self.assertGreaterEqual(fake_silero.resets, 1)
+
+    def test_lounge_distance_catalog_and_pipeline_enrichment(self) -> None:
+        from ticket_assistant.lounge import LoungeDistanceCatalog
+
+        cat = LoungeDistanceCatalog.from_file(current_lounge="V17")
+        self.assertEqual(cat.lounge_ids, ["V17"])
+        self.assertEqual(cat.gate_count, 29)
+
+        # Domestic V17 gates & noisy OCR formats
+        g414 = cat.lookup_gate("414号")
+        self.assertIsNotNone(g414)
+        assert g414 is not None
+        self.assertEqual((g414.lounge_id, g414.target, g414.distance_m, g414.walk_minutes), ("V17", "414", 120, 2))
+        self.assertEqual(cat.format_for_speech(g414), "从V17休息室前往414登机口距离120米，步行约2分钟。")
+
+        g415 = cat.lookup_gate("GATE 415A")
+        self.assertIsNotNone(g415)
+        assert g415 is not None
+        self.assertEqual((g415.lounge_id, g415.target, g415.distance_m), ("V17", "415", 150))
+
+        g926 = cat.lookup_gate("926")
+        self.assertIsNotNone(g926)
+        assert g926 is not None
+        self.assertEqual((g926.lounge_id, g926.distance_m, g926.walk_minutes), ("V17", 190, 3))
+
+        # Demo test gate H22 included in V17
+        gh22 = cat.lookup_gate("GATE H22")
+        self.assertIsNotNone(gh22)
+        assert gh22 is not None
+        self.assertEqual((gh22.lounge_id, gh22.target, gh22.distance_m, gh22.walk_minutes), ("V17", "H22", 180, 3))
+        self.assertEqual(cat.format_for_speech(gh22), "从V17休息室前往H22登机口距离180米，步行约3分钟。")
+
+        # Removed V23 gates & unknown gates must return None
+        self.assertIsNone(cat.lookup_gate("463"))
+        self.assertIsNone(cat.lookup_gate("479"))
+        self.assertIsNone(cat.lookup_gate("Z99"))
+
+        # Landmarks (V17 only)
+        wc = cat.lookup_landmark("洗手间")
+        self.assertIsNotNone(wc)
+        assert wc is not None
+        self.assertEqual((wc.lounge_id, wc.distance_m), ("V17", 280))
+        self.assertIsNone(cat.lookup_landmark("边防"))
+
+        # End-to-end pipeline enrichment for a V17 gate
+        class _Gate414Recognizer(TicketRecognizer):
+            def recognize(self, request: TicketRecognitionRequest) -> TicketRecognitionResult:
+                ticket = FlightTicketInfo(
+                    passenger_name="张先生",
+                    airline="东方航空",
+                    flight_number="MU5138",
+                    gate="414",
+                    boarding_time="10:20",
+                    seat="8A",
+                )
+                return TicketRecognitionResult(recognized=True, ticket=ticket, provider="test_agent")
+
+        cfg = AppConfig()
+        cfg.announce_before_scan = False
+        cfg.tts.provider = "mock"
+        pipeline = TicketAssistantPipeline(
+            cfg,
+            microphone=_FakeMic(),   # type: ignore[arg-type]
+            camera=_FakeCamera(),    # type: ignore[arg-type]
+            speaker=_FakeSpeaker(),  # type: ignore[arg-type]
+            recognizer=_Gate414Recognizer(),
+            tts=build_tts_engine(cfg.tts),
+        )
+        record = pipeline.trigger_ticket_scan(trigger_source="test")
+        self.assertIn("登机口414", record.spoken_text)
+        self.assertIn("从V17休息室前往414登机口距离120米，步行约2分钟。", record.spoken_text)
+        self.assertEqual(record.result.ticket.extra["lounge_distance"]["distance_m"], 120)  # type: ignore[union-attr]
+        self.assertEqual(pipeline.status()["lounge"]["lounges"], ["V17"])
+        self.assertEqual(pipeline.status()["lounge"]["gate_count"], 29)
 
 
 if __name__ == "__main__":
