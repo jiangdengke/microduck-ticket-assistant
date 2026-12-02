@@ -1,0 +1,22 @@
+[Unit]
+Description=Microduck On-Device Flight Ticket Voice & Vision Assistant
+After=network-online.target sound.target mediad.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=radxa
+Group=radxa
+SupplementaryGroups=audio video robot
+WorkingDirectory=/home/radxa/ticket_assistant
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=1
+Environment=OMP_WAIT_POLICY=PASSIVE
+Environment=GGML_NUM_THREADS=1
+EnvironmentFile=-/home/radxa/ticket_assistant/.env
+ExecStart=/home/radxa/ticket_assistant/.venv/bin/python -m ticket_assistant run --config /home/radxa/ticket_assistant/config.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

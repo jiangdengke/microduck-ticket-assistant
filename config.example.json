@@ -1,0 +1,83 @@
+{
+  "audio": {
+    "voice_device_json": "/opt/robot/feetech-ft5-r5/voice-device.json",
+    "alsa_device": "",
+    "mic_sample_rate": 16000,
+    "mic_capture_channel": "right",
+    "mic_pga_volume": 74,
+    "mic_enable_hpf": true,
+    "speaker_sample_rate": 24000,
+    "vad_enabled": true,
+    "vad_backend": "auto",
+    "vad_speech_prob_start": 0.60,
+    "vad_speech_prob_sustain": 0.35,
+    "vad_min_speech_chunks": 4,
+    "vad_min_rms": 0.015,
+    "vad_noise_multiplier": 1.65,
+    "vad_sustain_ratio": 0.72,
+    "vad_start_frames": 3,
+    "vad_silence_ms": 600,
+    "vad_min_speech_ms": 280,
+    "vad_max_speech_ms": 6000,
+    "vad_preroll_ms": 500,
+    "mic_warmup_s": 0.8,
+    "post_speak_cooldown_s": 0.7
+  },
+  "camera": {
+    "frame_url": "http://127.0.0.1:8080/frame",
+    "signalling_url": "ws://127.0.0.1:8443",
+    "keep_alive": false,
+    "stream_fps": 1.0,
+    "burst_frames": 2,
+    "burst_interval_s": 0.35,
+    "ae_settle_limit_s": 2.5,
+    "ae_min_cold_s": 1.5
+  },
+  "agent": {
+    "provider": "auto",
+    "api_key": "",
+    "app_id": "",
+    "workspace_id": "",
+    "vl_model": "qwen3-vl-plus",
+    "max_images": 1,
+    "demo_mode": false
+  },
+  "asr": {
+    "provider": "auto",
+    "model": "qwen3-omni-flash",
+    "keyword_required": true,
+    "keywords": [
+      "机票",
+      "登机牌",
+      "航班",
+      "登机口",
+      "查票",
+      "看票",
+      "扫票",
+      "识别",
+      "座位号",
+      "小鸭",
+      "boarding pass",
+      "ticket",
+      "flight"
+    ]
+  },
+  "tts": {
+    "provider": "edge",
+    "edge_voice": "zh-CN-XiaoxiaoNeural",
+    "edge_rate": "+0%",
+    "aliyun_model": "cosyvoice-v1",
+    "aliyun_voice": "longxiaochun"
+  },
+  "server": {
+    "enabled": true,
+    "host": "0.0.0.0",
+    "port": 8095
+  },
+  "trigger_cooldown_s": 2.0,
+  "announce_before_scan": true,
+  "scanning_prompt_text": "收到，正在识别机票信息，请稍候。",
+  "voice_ack_cue_enabled": true,
+  "voice_ack_cue_volume": 0.12,
+  "save_artifacts_dir": "/tmp/ticket-assistant-captures"
+}

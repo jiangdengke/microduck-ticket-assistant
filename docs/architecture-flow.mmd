@@ -1,0 +1,33 @@
+flowchart TD
+    Mic["HAT 麦克风<br/>aic3104 右声道 16kHz"]
+    VAD{"Silero 神经网络 VAD<br/>+ 近场底噪门限"}
+    DropNoise["丢弃非人声杂音<br/>敲键盘 / 纸张 / 碰桌"]
+    VoiceSeg(["捕获有效语音段<br/>静音 600ms 切分"])
+    AckCue["轻柔提示音 叮 95ms<br/>防回声抑制 并行播放"]
+    ASR["阿里云百炼 ASR<br/>qwen3-omni-flash 转写"]
+    Keyword{"命中关键词?<br/>机票 / 登机牌 / 航班等"}
+    Ignore["静默忽略闲聊"]
+    HTTP["局域网 HTTP 手动触发<br/>POST :8095/trigger"]
+    StartScan(["并行启动机票识别"])
+
+    Prompt["预热缓存提示音 0ms<br/>收到，正在识别机票信息"]
+    Camera["mediad 相机按需唤醒<br/>WS 8443 + 测光 + PNG 抓拍"]
+    Agent["阿里云百炼视觉 / 智能体<br/>Bailian App 或 qwen3-vl-plus"]
+    TTS["TTS 语音合成<br/>edge-tts 或 DashScope"]
+    Speaker["HAT 扬声器播报<br/>GStreamer 解码 + aplay<br/>播报期间抑制麦克风"]
+
+    Mic --> VAD
+    VAD -- "非人声 / 杂音" --> DropNoise
+    VAD -- "检测到人声" --> VoiceSeg
+    VoiceSeg --> AckCue
+    VoiceSeg --> ASR
+    ASR --> Keyword
+    Keyword -- "未命中" --> Ignore
+    Keyword -- "命中关键词" --> StartScan
+    HTTP --> StartScan
+    StartScan --> Prompt
+    StartScan --> Camera
+    Camera --> Agent
+    Agent --> TTS
+    Prompt -. "播完汇合 避免重叠" .-> TTS
+    TTS --> Speaker

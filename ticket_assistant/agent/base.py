@@ -1,0 +1,126 @@
+"""Data contracts and abstract interface for flight ticket recognition."""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from ..hardware.camera import CameraFrame
+
+
+class TicketRecognitionError(RuntimeError):
+    """Raised when the remote ticket recognition agent fails."""
+
+
+@dataclass
+class FlightTicketInfo:
+    """Structured flight ticket / boarding pass information."""
+
+    passenger_name: str = ""
+    airline: str = ""
+    flight_number: str = ""
+    flight_date: str = ""
+    departure_city: str = ""
+    departure_airport: str = ""
+    departure_code: str = ""
+    arrival_city: str = ""
+    arrival_airport: str = ""
+    arrival_code: str = ""
+    departure_time: str = ""
+    boarding_time: str = ""
+    terminal: str = ""
+    gate: str = ""
+    seat: str = ""
+    boarding_group: str = ""
+    raw_text: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def has_key_info(self) -> bool:
+        return bool(self.flight_number or self.gate or self.seat or self.departure_city or self.arrival_city)
+
+    def to_speech_text(self) -> str:
+        """Render a concise, natural Chinese spoken announcement from structured fields."""
+        parts: list[str] = []
+        if self.passenger_name:
+            parts.append(f"{self.passenger_name}您好")
+        flight_desc = "".join(x for x in (self.airline, self.flight_number) if x)
+        if flight_desc:
+            parts.append(f"您乘坐的是{flight_desc}航班")
+
+        dep = self.departure_airport or self.departure_city or self.departure_code
+        arr = self.arrival_airport or self.arrival_city or self.arrival_code
+        if dep and arr:
+            parts.append(f"从{dep}飞往{arr}")
+        elif arr:
+            parts.append(f"飞往{arr}")
+
+        if self.flight_date:
+            parts.append(f"航班日期{self.flight_date}")
+        if self.terminal:
+            parts.append(f"{self.terminal}航站楼")
+        if self.gate:
+            parts.append(f"登机口{self.gate}")
+        if self.boarding_time:
+            parts.append(f"登机时间{self.boarding_time}")
+        elif self.departure_time:
+            parts.append(f"起飞时间{self.departure_time}")
+        if self.seat:
+            parts.append(f"座位号{self.seat}")
+
+        if not parts:
+            return "未从画面中识别到清晰的机票信息，请将登机牌正对摄像头后再试。"
+        return "，".join(parts) + "。"
+
+
+@dataclass
+class TicketRecognitionRequest:
+    """Inputs passed from the hardware pipeline to the recognition agent."""
+
+    frames: list[CameraFrame]
+    trigger_source: str = "manual"      # "voice_vad" | "http_manual" | "cli"
+    audio_wav: bytes | None = None      # Optional speech clip from HAT microphone
+    user_prompt: str = "请从相机画面中提取机票或登机牌信息。"
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class TicketRecognitionResult:
+    """Normalized output returned by a TicketRecognizer."""
+
+    recognized: bool
+    ticket: FlightTicketInfo | None = None
+    speech_text: str = ""
+    provider: str = ""
+    is_placeholder: bool = False
+    raw_response: dict[str, Any] = field(default_factory=dict)
+    error: str = ""
+
+    def resolved_speech_text(self) -> str:
+        if self.speech_text.strip():
+            return self.speech_text.strip()
+        if self.ticket is not None:
+            return self.ticket.to_speech_text()
+        if self.error:
+            return f"机票识别失败：{self.error}"
+        return "暂时没有识别到机票信息，请调整角度后重试。"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "recognized": self.recognized,
+            "ticket": self.ticket.to_dict() if self.ticket else None,
+            "speech_text": self.resolved_speech_text(),
+            "provider": self.provider,
+            "is_placeholder": self.is_placeholder,
+            "error": self.error,
+        }
+
+
+class TicketRecognizer(ABC):
+    """Abstract base class for flight ticket extraction agents."""
+
+    @abstractmethod
+    def recognize(self, request: TicketRecognitionRequest) -> TicketRecognitionResult:
+        """Extract flight ticket info from camera PNG frame(s) and optional mic audio."""
