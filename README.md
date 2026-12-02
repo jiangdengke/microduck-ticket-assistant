@@ -34,6 +34,7 @@ flowchart TD
     Prompt["预热缓存提示音 0ms<br/>收到，正在识别机票信息"]
     Camera["mediad 相机按需唤醒<br/>WS 8443 + 测光 + PNG 抓拍"]
     Agent["阿里云百炼视觉 / 智能体<br/>Bailian App 或 qwen3-vl-plus"]
+    Lounge["隐私话术模板 + V17 测距查表<br/>隐藏行程与座位 + 步行米数与耗时"]
     TTS["TTS 语音合成<br/>edge-tts 或 DashScope"]
     Speaker["HAT 扬声器播报<br/>GStreamer 解码 + aplay<br/>播报期间抑制麦克风"]
 
@@ -49,12 +50,30 @@ flowchart TD
     StartScan --> Prompt
     StartScan --> Camera
     Camera --> Agent
-    Agent --> TTS
+    Agent --> Lounge
+    Lounge --> TTS
     Prompt -. "播完汇合 避免重叠" .-> TTS
     TTS --> Speaker
 ```
 
 </details>
+
+---
+
+## V17 休息室测距与播报话术
+
+识别到机票结构化字段后，系统会由本地模板统一生成播报文案并查表追加步行距离（不依赖大模型口算，确保数字 100% 准确）：
+
+- **敬语与隐私规则**：
+  - 统一以 **「尊敬的 XX 旅客您好」** 开场（未识别到姓名时为「尊敬的旅客您好」）。
+  - 播报 **航班号、航站楼、登机口、登机/起飞时间** 以及 **从 V17 休息室出发的距离与步行耗时**。
+  - **不播报出发/到达地（从哪飞哪）**，**不播报座位号**，保护贵宾厅旅客隐私（结构化字段仍保留在 `/health` 调试接口中）。
+- **播报示例**：
+  > `尊敬的JOHN DOE旅客您好，您乘坐的是AC 2505航班，登机口H22，登机时间07:45。从V17休息室前往H22登机口距离180米，步行约3分钟。`
+- **内置测距数据**（[lounge_distances.json](ticket_assistant/data/lounge_distances.json)）：
+  - **V17 国内休息室登机口**：`401–424`（120–610 米）、`926–929`（190–280 米），另保留测试演示登机口 `H22`（180 米，步行约 3 分钟），共 29 个登机口。
+  - **周边地标**：北一指廊入口（400 米）、北二指廊入口（100 米）、奎元馆（390 米）、北一至北二中段步行梯/洗手间（280 米）、中转柜台（150 米）。
+  - 支持将 `lounge.data_path` 指向自定义 `.json` 或 `.xlsx` 测距表，直接热替换数据（纯标准库解析，无需安装 `openpyxl`）。
 
 ---
 
@@ -64,7 +83,7 @@ flowchart TD
 ticket_assistant/
 ├── .env.example                      # 环境变量模板（复制到鸭子 .env 填写密钥，严禁提交真实密钥）
 ├── .gitignore                        # 忽略 .env / .venv / config.json / 测试 PDF / 缓存文件
-├── config.example.json               # 完整配置模板（音频 VAD / 相机 AE / 百炼 / ASR / TTS / HTTP）
+├── config.example.json               # 完整配置模板（音频 VAD / 相机 AE / 百炼 / ASR / TTS / 休息室 / HTTP）
 ├── deploy.sh                         # 一键同步部署到鸭子本机并安装开机自启服务
 ├── ticket-assistant.service          # systemd 开机自启服务模板（含 OpenMP 单线程降温配置）
 ├── requirements.txt                  # 轻量化依赖（edge-tts + pysilero-vad）
@@ -73,9 +92,12 @@ ticket_assistant/
 │   └── architecture-flow.svg         # 端到端流程图矢量渲染图
 ├── ticket_assistant/
 │   ├── config.py                     # 配置模型（.env + JSON + 环境变量覆盖）
-│   ├── pipeline.py                   # 核心编排（VAD -> 轻提示音/ASR -> 并行提示+抓拍 -> 百炼 -> TTS）
+│   ├── lounge.py                     # V17 休息室测距查表与步行时间估算（支持 JSON / XLSX）
+│   ├── pipeline.py                   # 核心编排（VAD -> 轻提示音/ASR -> 并行提示+抓拍 -> 百炼 -> 测距 -> TTS）
 │   ├── server.py                     # 局域网 HTTP 控制与调试接口 (:8095)
 │   ├── main.py                       # CLI 入口（run / scan / speak / test-mic / test-camera）
+│   ├── data/
+│   │   └── lounge_distances.json     # V17 国内休息室登机口与地标测距数据（含 H22 演示数据）
 │   ├── hardware/
 │   │   ├── microphone.py             # HAT 右声道采集 + Silero 神经网络/能量双后端 VAD + 回声抑制
 │   │   ├── speaker.py                # HAT 扬声器播放（PCM16 / WAV / GStreamer MP3）+ 柔音提示音合成
@@ -84,14 +106,14 @@ ticket_assistant/
 │   │   ├── base.py                   # ASREngine 接口与关键词匹配器
 │   │   └── aliyun.py                 # 阿里云百炼 qwen3-omni-flash 流式 SSE 语音转写
 │   ├── agent/
-│   │   ├── base.py                   # FlightTicketInfo 数据模型与语音文案格式化
+│   │   ├── base.py                   # FlightTicketInfo 数据模型与隐私语音话术格式化
 │   │   └── aliyun_agent.py           # 百炼智能体 App API / qwen3-vl-plus / 占位模式自动路由
 │   └── tts/
 │       ├── base.py                   # TTSEngine 抽象接口与离线 mock 提示音
 │       ├── edge.py                   # Edge-TTS（当前默认，免费免密）
 │       └── aliyun.py                 # 阿里云 DashScope CosyVoice TTS 预留插件
 └── tests/
-    └── test_pipeline.py              # 16 项单元测试（纯标准库即可本地运行）
+    └── test_pipeline.py              # 17 项单元测试（纯标准库即可本地运行）
 ```
 
 ---
@@ -184,7 +206,8 @@ ssh radxa@192.168.50.154 "journalctl -u ticket-assistant -n 50 --no-pager"
 | `voice_ack_cue_volume` | `0.12` | 提示音音量（建议 `0.05`–`0.30`） |
 | `camera.ae_settle_limit_s` | `2.5` | 相机冷启动曝光稳定等待上限（秒） |
 | `asr.keyword_required` | `true` | 是否启用关键词门控（`false` 时任意人声直接触发拍照） |
-| `lounge.current_lounge` | `"V17"` | 当前休息室 ID（内置 V17 国内休息室 28 个登机口测距表） |
+| `lounge.current_lounge` | `"V17"` | 当前休息室 ID（内置 V17 国内休息室 28 个登机口 + H22 演示数据） |
+| `lounge.data_path` | `""` | 留空用内置 JSON；也可指定自定义 `.json` / `.xlsx` 测距表路径 |
 | `lounge.walk_speed_m_per_min` | `75.0` | 步行时间估算速度（米/分钟） |
 | `tts.provider` | `"edge"` | `"edge"`（免密）或 `"aliyun"`（DashScope CosyVoice，需安装 `dashscope`） |
 
@@ -200,7 +223,7 @@ ssh radxa@192.168.50.154 "journalctl -u ticket-assistant -n 50 --no-pager"
 
 ## 本地运行单元测试
 
-无需连接鸭子硬件或联网，在仓库根目录用纯 Python 标准库即可运行全部 16 项单元测试：
+无需连接鸭子硬件或联网，在仓库根目录用纯 Python 标准库即可运行全部 17 项单元测试：
 
 ```bash
 python3 -m unittest discover -s tests -v

@@ -13,6 +13,7 @@ flowchart TD
     Prompt["预热缓存提示音 0ms<br/>收到，正在识别机票信息"]
     Camera["mediad 相机按需唤醒<br/>WS 8443 + 测光 + PNG 抓拍"]
     Agent["阿里云百炼视觉 / 智能体<br/>Bailian App 或 qwen3-vl-plus"]
+    Lounge["隐私话术模板 + V17 测距查表<br/>隐藏行程与座位 + 步行米数与耗时"]
     TTS["TTS 语音合成<br/>edge-tts 或 DashScope"]
     Speaker["HAT 扬声器播报<br/>GStreamer 解码 + aplay<br/>播报期间抑制麦克风"]
 
@@ -28,6 +29,7 @@ flowchart TD
     StartScan --> Prompt
     StartScan --> Camera
     Camera --> Agent
-    Agent --> TTS
+    Agent --> Lounge
+    Lounge --> TTS
     Prompt -. "播完汇合 避免重叠" .-> TTS
     TTS --> Speaker
