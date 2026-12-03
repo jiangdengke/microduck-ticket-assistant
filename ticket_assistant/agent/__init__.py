@@ -6,6 +6,7 @@ from .base import (
     TicketRecognitionRequest,
     TicketRecognitionResult,
     TicketRecognizer,
+    format_spoken_time,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "TicketRecognitionResult",
     "TicketRecognizer",
     "build_ticket_recognizer",
+    "format_spoken_time",
 ]

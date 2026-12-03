@@ -3,9 +3,65 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
+import re
 from typing import Any
 
 from ..hardware.camera import CameraFrame
+
+
+def _render_chinese_hm(hour: int, minute: int) -> str | None:
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    if minute == 0:
+        return f"{hour}点整"
+    if minute < 10:
+        return f"{hour}点0{minute}分"
+    return f"{hour}点{minute}分"
+
+
+def format_spoken_time(raw: str) -> str:
+    """Convert raw boarding-pass time strings (e.g. '1810', '07:45', '1900') into natural Chinese speech."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+
+    # 1) Pure 4-digit IATA/boarding-pass time: "1810" -> "18点10分", "1900" -> "19点整"
+    m = re.fullmatch(r"(\d{2})(\d{2})", text)
+    if m:
+        rendered = _render_chinese_hm(int(m.group(1)), int(m.group(2)))
+        if rendered:
+            return rendered
+
+    # 2) HH:MM / H:MM / HH：MM / HH.MM (optional AM/PM or leading date)
+    m = re.search(r"(?:^|\s)(\d{1,2})\s*[:：.]\s*(\d{2})(?:\s*(AM|PM))?(?:$|\s)", text, flags=re.IGNORECASE)
+    if m:
+        hour, minute = int(m.group(1)), int(m.group(2))
+        ampm = (m.group(3) or "").upper()
+        if ampm == "PM" and 1 <= hour <= 11:
+            hour += 12
+        elif ampm == "AM" and hour == 12:
+            hour = 0
+        rendered = _render_chinese_hm(hour, minute)
+        if rendered:
+            return rendered
+
+    # 3) Chinese time: "18点10分" / "09时00分" / "18点"
+    m = re.fullmatch(r"(\d{1,2})\s*[点时]\s*(?:(\d{1,2})\s*分?|整)?", text)
+    if m:
+        hour = int(m.group(1))
+        minute = int(m.group(2)) if m.group(2) is not None else 0
+        rendered = _render_chinese_hm(hour, minute)
+        if rendered:
+            return rendered
+
+    # 4) Trailing 4-digit time after a date token (e.g. "21FEB 1810")
+    m = re.search(r"\s(\d{2})(\d{2})$", text)
+    if m:
+        rendered = _render_chinese_hm(int(m.group(1)), int(m.group(2)))
+        if rendered:
+            return rendered
+
+    return text
 
 
 class TicketRecognitionError(RuntimeError):
@@ -71,9 +127,9 @@ class FlightTicketInfo:
         if self.gate:
             parts.append(f"登机口{self.gate}")
         if self.boarding_time:
-            parts.append(f"登机时间{self.boarding_time}")
+            parts.append(f"登机时间为{format_spoken_time(self.boarding_time)}")
         elif self.departure_time:
-            parts.append(f"起飞时间{self.departure_time}")
+            parts.append(f"起飞时间为{format_spoken_time(self.departure_time)}")
 
         return "，".join(parts) + "。"
 

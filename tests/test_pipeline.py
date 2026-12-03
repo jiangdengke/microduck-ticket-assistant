@@ -236,7 +236,33 @@ class TicketAssistantTests(unittest.TestCase):
         dup_text = dup.to_speech_text()
         self.assertIn("尊敬的JOHN DOE旅客您好", dup_text)
         self.assertIn("您乘坐的是AC 2505航班", dup_text)
+        self.assertIn("登机时间为7点45分", dup_text)
         self.assertNotIn("ACAC", dup_text)
+
+        # Compact 4-digit IATA time like "1810" / "1900" / "0705" should be spoken naturally
+        from ticket_assistant.agent import format_spoken_time
+
+        self.assertEqual(format_spoken_time("1810"), "18点10分")
+        self.assertEqual(format_spoken_time("1900"), "19点整")
+        self.assertEqual(format_spoken_time("0705"), "7点05分")
+        self.assertEqual(format_spoken_time("07:45"), "7点45分")
+        self.assertEqual(format_spoken_time("2:30 PM"), "14点30分")
+        self.assertEqual(format_spoken_time("21FEB 1810"), "18点10分")
+        self.assertEqual(format_spoken_time("待定"), "待定")
+
+        cz = FlightTicketInfo(
+            passenger_name="陈女士",
+            airline="南方航空",
+            flight_number="CZ3999",
+            terminal="T2",
+            gate="7",
+            boarding_time="1810",
+            seat="50B",
+        )
+        self.assertEqual(
+            cz.to_speech_text(),
+            "尊敬的陈女士旅客您好，您乘坐的是南方航空CZ3999航班，T2航站楼，登机口7，登机时间为18点10分。",
+        )
 
     def test_aliyun_placeholder_and_demo_mode(self) -> None:
         cfg = AppConfig().agent
