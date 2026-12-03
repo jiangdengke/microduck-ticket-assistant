@@ -78,6 +78,11 @@ def normalize_gate_candidates(raw_gate: str) -> list[str]:
     for token in text.split():
         if token not in candidates:
             candidates.append(token)
+        # Strip leading zeros on pure numeric gates (e.g. "07" -> "7")
+        if token.isdigit():
+            stripped = token.lstrip("0") or "0"
+            if stripped not in candidates:
+                candidates.append(stripped)
         # Strip optional single-letter prefix/suffix around a 3+ digit gate number (e.g. G414 / 414A -> 414)
         m = re.fullmatch(r"[A-Z]?(\d{3,4})[A-Z]?", token)
         if m and m.group(1) not in candidates:
@@ -90,9 +95,9 @@ def extract_gate_from_text(text: str) -> str:
     if not text:
         return ""
     patterns = (
-        r"登机口\s*(?:为|是|:|：)?\s*([A-Z]?\d{2,4}[A-Z]?)",
-        r"([A-Z]?\d{3}[A-Z]?)\s*(?:号)?登机口",
-        r"\bGATE\s*[:#]?\s*([A-Z]?\d{2,4}[A-Z]?)\b",
+        r"登机口\s*(?:为|是|:|：)?\s*([A-Z]?\d{1,4}[A-Z]?)",
+        r"([A-Z]?\d{1,4}[A-Z]?)\s*(?:号)?登机口",
+        r"\bGATE\s*[:#]?\s*([A-Z]?\d{1,4}[A-Z]?)\b",
     )
     for pat in patterns:
         m = re.search(pat, text, flags=re.IGNORECASE)

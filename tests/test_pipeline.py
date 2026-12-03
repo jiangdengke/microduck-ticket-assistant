@@ -628,7 +628,7 @@ class TicketAssistantTests(unittest.TestCase):
 
         cat = LoungeDistanceCatalog.from_file(current_lounge="V17")
         self.assertEqual(cat.lounge_ids, ["V17"])
-        self.assertEqual(cat.gate_count, 29)
+        self.assertEqual(cat.gate_count, 30)
 
         # Domestic V17 gates & noisy OCR formats
         g414 = cat.lookup_gate("414号")
@@ -647,12 +647,19 @@ class TicketAssistantTests(unittest.TestCase):
         assert g926 is not None
         self.assertEqual((g926.lounge_id, g926.distance_m, g926.walk_minutes), ("V17", 190, 3))
 
-        # Demo test gate H22 included in V17
+        # Demo test gates H22 and 7 included in V17
         gh22 = cat.lookup_gate("GATE H22")
         self.assertIsNotNone(gh22)
         assert gh22 is not None
         self.assertEqual((gh22.lounge_id, gh22.target, gh22.distance_m, gh22.walk_minutes), ("V17", "H22", 180, 3))
         self.assertEqual(cat.format_for_speech(gh22), "从V17休息室前往H22登机口距离180米，步行约3分钟。")
+
+        for raw_g7 in ("7", "07", "7号", "GATE 7"):
+            g7 = cat.lookup_gate(raw_g7)
+            self.assertIsNotNone(g7)
+            assert g7 is not None
+            self.assertEqual((g7.lounge_id, g7.target, g7.distance_m, g7.walk_minutes), ("V17", "7", 240, 4))
+            self.assertEqual(cat.format_for_speech(g7), "从V17休息室前往7登机口距离240米，步行约4分钟。")
 
         # Removed V23 gates & unknown gates must return None
         self.assertIsNone(cat.lookup_gate("463"))
@@ -695,7 +702,7 @@ class TicketAssistantTests(unittest.TestCase):
         self.assertIn("从V17休息室前往414登机口距离120米，步行约2分钟。", record.spoken_text)
         self.assertEqual(record.result.ticket.extra["lounge_distance"]["distance_m"], 120)  # type: ignore[union-attr]
         self.assertEqual(pipeline.status()["lounge"]["lounges"], ["V17"])
-        self.assertEqual(pipeline.status()["lounge"]["gate_count"], 29)
+        self.assertEqual(pipeline.status()["lounge"]["gate_count"], 30)
 
 
 if __name__ == "__main__":

@@ -71,7 +71,7 @@ flowchart TD
 - **播报示例**：
   > `尊敬的JOHN DOE旅客您好，您乘坐的是AC 2505航班，登机口H22，登机时间07:45。从V17休息室前往H22登机口距离180米，步行约3分钟。`
 - **内置测距数据**（[lounge_distances.json](ticket_assistant/data/lounge_distances.json)）：
-  - **V17 国内休息室登机口**：`401–424`（120–610 米）、`926–929`（190–280 米），另保留测试演示登机口 `H22`（180 米，步行约 3 分钟），共 29 个登机口。
+  - **V17 国内休息室登机口**：`401–424`（120–610 米）、`926–929`（190–280 米），另保留测试演示登机口 `H22`（180 米，步行约 3 分钟）和 `7`（240 米，步行约 4 分钟），共 30 个登机口。
   - **周边地标**：北一指廊入口（400 米）、北二指廊入口（100 米）、奎元馆（390 米）、北一至北二中段步行梯/洗手间（280 米）、中转柜台（150 米）。
   - 支持将 `lounge.data_path` 指向自定义 `.json` 或 `.xlsx` 测距表，直接热替换数据（纯标准库解析，无需安装 `openpyxl`）。
 
@@ -97,7 +97,7 @@ ticket_assistant/
 │   ├── server.py                     # 局域网 HTTP 控制与调试接口 (:8095)
 │   ├── main.py                       # CLI 入口（run / scan / speak / test-mic / test-camera）
 │   ├── data/
-│   │   └── lounge_distances.json     # V17 国内休息室登机口与地标测距数据（含 H22 演示数据）
+│   │   └── lounge_distances.json     # V17 国内休息室登机口与地标测距数据（含 H22 / 7 演示数据）
 │   ├── hardware/
 │   │   ├── microphone.py             # HAT 右声道采集 + Silero 神经网络/能量双后端 VAD + 回声抑制
 │   │   ├── speaker.py                # HAT 扬声器播放（PCM16 / WAV / GStreamer MP3）+ 柔音提示音合成
