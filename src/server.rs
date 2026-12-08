@@ -1,0 +1,183 @@
+//! Lightweight `axum` HTTP control & inspection server (:8095).
+//! Exposes `GET /`, `GET /health`, `GET /frame`, `GET /audio/latest`, `POST /trigger`, `POST /speak`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tracing::info;
+
+use crate::config::ServerConfig;
+use crate::pipeline::{PipelineError, TicketAssistantPipeline};
+
+#[derive(Debug, Default, Deserialize)]
+struct TriggerBody {
+    prompt: Option<String>,
+    #[serde(default)]
+    demo: bool,
+    announce: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SpeakBody {
+    #[serde(default)]
+    text: String,
+}
+
+fn no_store_json(status: StatusCode, payload: Value) -> Response {
+    let mut resp = (status, Json(payload)).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn no_store_bytes(status: StatusCode, content_type: &'static str, data: Vec<u8>) -> Response {
+    let mut resp = (status, data).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn handle_health(State(pipeline): State<Arc<TicketAssistantPipeline>>) -> Response {
+    no_store_json(StatusCode::OK, pipeline.status())
+}
+
+async fn handle_frame(State(pipeline): State<Arc<TicketAssistantPipeline>>) -> Response {
+    match pipeline.camera.capture_png().await {
+        Ok(frame) => no_store_bytes(StatusCode::OK, "image/png", frame.png_bytes),
+        Err(e) => no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+async fn handle_audio_latest(State(pipeline): State<Arc<TicketAssistantPipeline>>) -> Response {
+    match pipeline.microphone.latest_segment() {
+        Some(seg) => no_store_bytes(StatusCode::OK, "audio/wav", seg.wav_bytes),
+        None => no_store_json(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "尚未录到有效语音段" }),
+        ),
+    }
+}
+
+async fn handle_trigger(
+    State(pipeline): State<Arc<TicketAssistantPipeline>>,
+    body: Option<Json<TriggerBody>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match pipeline
+        .trigger_ticket_scan("http_manual", None, req.prompt, req.demo, req.announce)
+        .await
+    {
+        Ok(record) => no_store_json(
+            StatusCode::OK,
+            json!({ "ok": true, "run": record.to_json() }),
+        ),
+        Err(PipelineError::Busy) => no_store_json(
+            StatusCode::CONFLICT,
+            json!({ "ok": false, "error": PipelineError::Busy.to_string() }),
+        ),
+        Err(e) => no_store_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": e.to_string() }),
+        ),
+    }
+}
+
+async fn handle_speak(
+    State(pipeline): State<Arc<TicketAssistantPipeline>>,
+    Json(body): Json<SpeakBody>,
+) -> Response {
+    let text = body.text.trim().to_owned();
+    if text.is_empty() {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "缺少 text 参数" }),
+        );
+    }
+    match pipeline.speak_text(&text).await {
+        Ok(()) => no_store_json(
+            StatusCode::OK,
+            json!({ "ok": true, "spoken_text": text }),
+        ),
+        Err(e) => no_store_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": e.to_string() }),
+        ),
+    }
+}
+
+pub fn build_router(pipeline: Arc<TicketAssistantPipeline>) -> Router {
+    Router::new()
+        .route("/", get(handle_health))
+        .route("/health", get(handle_health))
+        .route("/frame", get(handle_frame))
+        .route("/audio/latest", get(handle_audio_latest))
+        .route("/trigger", post(handle_trigger))
+        .route("/speak", post(handle_speak))
+        .with_state(pipeline)
+}
+
+pub struct ControlHTTPServer {
+    addr: SocketAddr,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ControlHTTPServer {
+    pub async fn start(
+        config: &ServerConfig,
+        pipeline: Arc<TicketAssistantPipeline>,
+    ) -> Result<Self, std::io::Error> {
+        let bind_str = format!("{}:{}", config.host, config.port);
+        let listener = TcpListener::bind(&bind_str).await?;
+        let addr = listener.local_addr()?;
+        let router = build_router(pipeline);
+        let (tx, rx) = oneshot::channel::<()>();
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        info!(
+            "HTTP 控制接口已启动: http://{}:{} (GET /health, POST /trigger, POST /speak, GET /frame)",
+            addr.ip(),
+            addr.port()
+        );
+        Ok(Self {
+            addr,
+            shutdown_tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    pub fn bound_address(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        }
+    }
+}

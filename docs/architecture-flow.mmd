@@ -1,6 +1,6 @@
 flowchart TD
     Mic["HAT 麦克风<br/>aic3104 右声道 16kHz"]
-    VAD{"Silero 神经网络 VAD<br/>+ 近场底噪门限"}
+    VAD{"Silero ONNX 神经网络 VAD<br/>+ 近场底噪门限"}
     DropNoise["丢弃非人声杂音<br/>敲键盘 / 纸张 / 碰桌"]
     VoiceSeg(["捕获有效语音段<br/>静音 600ms 切分"])
     AckCue["轻柔提示音 叮 95ms<br/>防回声抑制 并行播放"]
@@ -14,8 +14,8 @@ flowchart TD
     Camera["mediad 相机按需唤醒<br/>WS 8443 + 测光 + PNG 抓拍"]
     Agent["阿里云百炼视觉 / 智能体<br/>Bailian App 或 qwen3-vl-plus"]
     Lounge["隐私话术模板 + V17 测距查表<br/>隐藏行程与座位 + 步行米数与耗时"]
-    TTS["TTS 语音合成<br/>edge-tts 或 DashScope"]
-    Speaker["HAT 扬声器播报<br/>GStreamer 解码 + aplay<br/>播报期间抑制麦克风"]
+    TTS["原生 Rust TTS 合成<br/>Edge-TTS 或 DashScope CosyVoice"]
+    Speaker["HAT 扬声器播报<br/>Symphonia MP3 解码 + aplay<br/>播报期间抑制麦克风"]
 
     Mic --> VAD
     VAD -- "非人声 / 杂音" --> DropNoise

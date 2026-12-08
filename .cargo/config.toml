@@ -1,0 +1,4 @@
+# Cross-compilation alias aligned with Microduck's official firmware toolchain
+# (Radxa ZERO 3W / RK3566 / ARM64 Debian).
+[alias]
+board = "zigbuild --release --target aarch64-unknown-linux-gnu.2.31"

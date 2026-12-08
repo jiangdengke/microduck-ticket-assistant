@@ -1,6 +1,0 @@
-# 鸭子本机轻量化依赖（edge-tts + 轻量 GGML Silero 神经网络人声 VAD）
-edge-tts>=7.0.0
-pysilero-vad>=3.4.0
-
-# 后续切阿里云百炼 Agent / DashScope CosyVoice TTS 时取消注释：
-# dashscope>=1.20.0

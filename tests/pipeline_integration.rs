@@ -1,0 +1,645 @@
+//! End-to-end integration tests for TicketAssistantPipeline and ControlHTTPServer.
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use zip::write::SimpleFileOptions;
+
+use microduck_ticket_assistant::agent::{
+    FlightTicketInfo, TicketRecognitionError, TicketRecognitionRequest, TicketRecognitionResult,
+    TicketRecognizer,
+};
+use microduck_ticket_assistant::asr::{ASREngine, ASRError, ASRResult};
+use microduck_ticket_assistant::config::AppConfig;
+use microduck_ticket_assistant::hardware::{
+    AudioLevel, CameraError, CameraFrame, CameraProvider, MicrophoneError, MicrophoneProvider,
+    SpeakerBackend, SpeakerError, SpeechSegment, parse_png_size, pcm16_to_wav,
+};
+use microduck_ticket_assistant::hardware::microphone::SpeechCallback;
+use microduck_ticket_assistant::lounge::LoungeDistanceCatalog;
+use microduck_ticket_assistant::pipeline::TicketAssistantPipeline;
+use microduck_ticket_assistant::server::ControlHTTPServer;
+use microduck_ticket_assistant::tts::{AudioFormat, TTSAudio, TTSEngine, TTSError, build_tts_engine};
+
+fn make_minimal_png(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFFFFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB88320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + payload.len());
+        body.extend_from_slice(tag);
+        body.extend_from_slice(payload);
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+        out
+    }
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    out.extend_from_slice(&chunk(b"IHDR", &ihdr));
+    out.extend_from_slice(&chunk(
+        b"IDAT",
+        &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+    ));
+    out.extend_from_slice(&chunk(b"IEND", &[]));
+    out
+}
+
+struct FakeMic {
+    running: AtomicBool,
+    latest_segment: Mutex<Option<SpeechSegment>>,
+    suppress_events: Mutex<Vec<&'static str>>,
+}
+
+impl FakeMic {
+    fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            latest_segment: Mutex::new(None),
+            suppress_events: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl MicrophoneProvider for FakeMic {
+    fn device(&self) -> &str {
+        "plughw:fake"
+    }
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+    fn vad_backend(&self) -> String {
+        "silero".into()
+    }
+    fn latest_level(&self) -> Option<AudioLevel> {
+        Some(AudioLevel {
+            rms: 0.01,
+            peak: 0.02,
+            dbfs: -40.0,
+            noise_floor: 0.005,
+            threshold: 0.018,
+            speaking: false,
+            timestamp: 1.0,
+            speech_prob: Some(0.0),
+        })
+    }
+    fn latest_segment(&self) -> Option<SpeechSegment> {
+        self.latest_segment.lock().unwrap().clone()
+    }
+    fn set_on_speech(&self, _cb: SpeechCallback) {}
+    async fn start(&self) -> Result<(), MicrophoneError> {
+        self.running.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+    async fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+    fn begin_suppress(&self) {
+        self.suppress_events.lock().unwrap().push("begin");
+    }
+    fn end_suppress(&self, _cooldown_s: Option<f64>) {
+        self.suppress_events.lock().unwrap().push("end");
+    }
+    async fn record_once(&self, _seconds: f64) -> Result<SpeechSegment, MicrophoneError> {
+        unreachable!()
+    }
+}
+
+type TimelineLog = Arc<Mutex<Vec<(&'static str, Instant)>>>;
+
+struct FakeCamera {
+    png: Vec<u8>,
+    latest: Mutex<Option<CameraFrame>>,
+    captures: AtomicUsize,
+    events: Option<TimelineLog>,
+}
+
+impl FakeCamera {
+    fn new() -> Self {
+        Self {
+            png: make_minimal_png(32, 24),
+            latest: Mutex::new(None),
+            captures: AtomicUsize::new(0),
+            events: None,
+        }
+    }
+}
+
+#[async_trait]
+impl CameraProvider for FakeCamera {
+    async fn start(&self) {}
+    async fn stop(&self) {}
+    fn capture_status(&self) -> Value {
+        json!({"active": true, "status": "active", "error": null})
+    }
+    fn latest_frame(&self) -> Option<CameraFrame> {
+        self.latest.lock().unwrap().clone()
+    }
+    async fn capture_png(&self) -> Result<CameraFrame, CameraError> {
+        self.captures.fetch_add(1, Ordering::Relaxed);
+        let f = CameraFrame {
+            png_bytes: self.png.clone(),
+            width: 32,
+            height: 24,
+            captured_at: 1.0,
+            source: "fake".into(),
+        };
+        *self.latest.lock().unwrap() = Some(f.clone());
+        Ok(f)
+    }
+    async fn capture_burst(
+        &self,
+        count: Option<usize>,
+        _interval_s: Option<f64>,
+    ) -> Result<Vec<CameraFrame>, CameraError> {
+        if let Some(ev) = &self.events {
+            ev.lock().unwrap().push(("capture_start", Instant::now()));
+        }
+        let n = count.unwrap_or(2);
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.capture_png().await?);
+        }
+        Ok(out)
+    }
+}
+
+struct FakeSpeaker {
+    played: Mutex<Vec<(AudioFormat, usize)>>,
+    delay: Duration,
+    events: Option<TimelineLog>,
+}
+
+impl FakeSpeaker {
+    fn new() -> Self {
+        Self {
+            played: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
+            events: None,
+        }
+    }
+}
+
+#[async_trait]
+impl SpeakerBackend for FakeSpeaker {
+    async fn play_audio(
+        &self,
+        data: &[u8],
+        format: AudioFormat,
+        _sample_rate: Option<u32>,
+        _channels: Option<u16>,
+    ) -> Result<(), SpeakerError> {
+        if let Some(ev) = &self.events {
+            ev.lock().unwrap().push(("play_start", Instant::now()));
+        }
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.played.lock().unwrap().push((format, data.len()));
+        if let Some(ev) = &self.events {
+            ev.lock().unwrap().push(("play_end", Instant::now()));
+        }
+        Ok(())
+    }
+    async fn stop_current(&self) {}
+}
+
+struct CustomRecognizer {
+    gate: String,
+    flight: String,
+    requests: Mutex<Vec<TicketRecognitionRequest>>,
+}
+
+#[async_trait]
+impl TicketRecognizer for CustomRecognizer {
+    fn active_mode(&self) -> String {
+        "test_agent".into()
+    }
+    async fn recognize(
+        &self,
+        request: &TicketRecognitionRequest,
+    ) -> Result<TicketRecognitionResult, TicketRecognitionError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let ticket = FlightTicketInfo {
+            passenger_name: "李女士".into(),
+            airline: "中国国航".into(),
+            flight_number: self.flight.clone(),
+            departure_airport: "北京首都".into(),
+            arrival_airport: "上海虹桥".into(),
+            terminal: "T3".into(),
+            gate: self.gate.clone(),
+            boarding_time: "09:30".into(),
+            seat: "12C".into(),
+            ..Default::default()
+        };
+        let speech = ticket.to_speech_text();
+        Ok(TicketRecognitionResult {
+            recognized: true,
+            ticket: Some(ticket),
+            speech_text: speech,
+            provider: "test_agent".into(),
+            is_placeholder: false,
+            raw_response: Value::Null,
+            error: String::new(),
+        })
+    }
+}
+
+struct FakeASR {
+    texts: Mutex<VecDeque<String>>,
+}
+
+#[async_trait]
+impl ASREngine for FakeASR {
+    fn name(&self) -> &str {
+        "fake_asr"
+    }
+    async fn transcribe(&self, _wav_bytes: &[u8]) -> Result<ASRResult, ASRError> {
+        let text = self.texts.lock().unwrap().pop_front().unwrap_or_default();
+        Ok(ASRResult {
+            text,
+            provider: "fake".into(),
+            latency_ms: 10,
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_voice_keyword_gate_ignores_chatter_and_triggers_on_keyword() {
+    let mut cfg = AppConfig {
+        announce_before_scan: false,
+        voice_ack_cue_enabled: true,
+        trigger_cooldown_s: 0.0,
+        ..Default::default()
+    };
+    cfg.tts.provider = "mock".into();
+    cfg.asr.keyword_required = true;
+    cfg.asr.keywords = vec!["机票".into(), "登机牌".into()];
+
+    let mic = Arc::new(FakeMic::new());
+    let cam = Arc::new(FakeCamera::new());
+    let spk = Arc::new(FakeSpeaker::new());
+    let rec = Arc::new(CustomRecognizer {
+        gate: "C18".into(),
+        flight: "CA1502".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let asr = Arc::new(FakeASR {
+        texts: Mutex::new(VecDeque::from([
+            "今天天气不错".into(),
+            "帮我查一下机票登机口".into(),
+        ])),
+    });
+    let tts = build_tts_engine(cfg.tts.clone()).unwrap();
+
+    let pipeline = TicketAssistantPipeline::with_components(
+        cfg,
+        mic.clone(),
+        cam.clone(),
+        spk.clone(),
+        rec.clone(),
+        Some(asr),
+        tts,
+    );
+    pipeline.start(true).await.unwrap();
+
+    let seg = SpeechSegment {
+        pcm16: vec![0, 0],
+        wav_bytes: b"RIFFwav".to_vec(),
+        sample_rate: 16000,
+        channels: 1,
+        duration_s: 1.0,
+        peak_dbfs: -20.0,
+        rms_dbfs: -25.0,
+        captured_at: 1.0,
+    };
+
+    // 1) Non-keyword speech -> plays soft ack cue only, no camera capture
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(cam.captures.load(Ordering::Relaxed), 0);
+    assert_eq!(spk.played.lock().unwrap().len(), 1);
+    assert_eq!(spk.played.lock().unwrap()[0].0, AudioFormat::Pcm);
+    assert_eq!(pipeline.status()["asr"]["last_transcript"], "今天天气不错");
+    assert_eq!(pipeline.status()["asr"]["last_keyword"], "");
+
+    // 2) Keyword speech -> soft ack cue + camera + recognizer + TTS
+    pipeline.handle_voice_segment(seg).await;
+    assert_eq!(pipeline.status()["run_count"], 1);
+    assert_eq!(pipeline.status()["asr"]["last_keyword"], "机票");
+    assert_eq!(cam.captures.load(Ordering::Relaxed), 2);
+    assert_eq!(spk.played.lock().unwrap().len(), 3);
+    assert!(
+        rec.requests.lock().unwrap()[0]
+            .user_prompt
+            .contains("帮我查一下机票登机口")
+    );
+
+    pipeline.stop().await;
+}
+
+#[tokio::test]
+async fn test_full_pipeline_echo_suppression_and_http_control() {
+    let mut cfg = AppConfig {
+        announce_before_scan: true,
+        ..Default::default()
+    };
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.tts.provider = "mock".into();
+
+    let mic = Arc::new(FakeMic::new());
+    let cam = Arc::new(FakeCamera::new());
+    let spk = Arc::new(FakeSpeaker::new());
+    let rec = Arc::new(CustomRecognizer {
+        gate: "414".into(),
+        flight: "CA1502".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let tts = build_tts_engine(cfg.tts.clone()).unwrap();
+
+    let pipeline = TicketAssistantPipeline::with_components(
+        cfg.clone(),
+        mic.clone(),
+        cam.clone(),
+        spk.clone(),
+        rec.clone(),
+        None,
+        tts,
+    );
+    pipeline.start(true).await.unwrap();
+    let mut server = ControlHTTPServer::start(&cfg.server, pipeline.clone())
+        .await
+        .unwrap();
+    let addr = server.bound_address();
+    let base = format!("http://{}:{}", addr.ip(), addr.port());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // GET /health
+    let health: Value = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["phase"], "listening");
+    assert_eq!(health["tts"]["provider"], "mock");
+    assert_eq!(health["lounge"]["lounges"], json!(["V17"]));
+    assert_eq!(health["lounge"]["gate_count"], 30);
+
+    // POST /trigger
+    let payload: Value = client
+        .post(format!("{base}/trigger"))
+        .json(&json!({ "prompt": "查一下登机口" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["run"]["result"]["ticket"]["flight_number"], "CA1502");
+    assert_eq!(
+        payload["run"]["result"]["ticket"]["extra"]["lounge_distance"]["distance_m"],
+        120
+    );
+    let spoken = payload["run"]["spoken_text"].as_str().unwrap();
+    assert!(spoken.contains("尊敬的李女士旅客您好"));
+    assert!(spoken.contains("从V17休息室前往414登机口距离120米，步行约2分钟。"));
+    assert!(!spoken.contains("12C"));
+    assert!(!spoken.contains("上海虹桥"));
+
+    assert_eq!(rec.requests.lock().unwrap().len(), 1);
+    assert_eq!(rec.requests.lock().unwrap()[0].frames.len(), 2);
+    assert_eq!(spk.played.lock().unwrap().len(), 2);
+    assert_eq!(
+        *mic.suppress_events.lock().unwrap(),
+        vec!["begin", "end", "begin", "end"]
+    );
+
+    // GET /frame
+    let frame_resp = client.get(format!("{base}/frame")).send().await.unwrap();
+    assert_eq!(frame_resp.headers()["content-type"], "image/png");
+    let frame_bytes = frame_resp.bytes().await.unwrap();
+    assert_eq!(parse_png_size(&frame_bytes).unwrap(), (32, 24));
+
+    // GET /audio/latest
+    let wav = pcm16_to_wav(&[0u8; 160], 16000, 1);
+    *mic.latest_segment.lock().unwrap() = Some(SpeechSegment {
+        pcm16: vec![0; 160],
+        wav_bytes: wav,
+        sample_rate: 16000,
+        channels: 1,
+        duration_s: 0.005,
+        peak_dbfs: -96.0,
+        rms_dbfs: -96.0,
+        captured_at: 1.0,
+    });
+    let wav_resp = client
+        .get(format!("{base}/audio/latest"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wav_resp.headers()["content-type"], "audio/wav");
+    assert!(wav_resp.bytes().await.unwrap().starts_with(b"RIFF"));
+
+    // POST /speak
+    let speak_resp: Value = client
+        .post(format!("{base}/speak"))
+        .json(&json!({ "text": "测试播报" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(speak_resp["ok"], true);
+    assert_eq!(speak_resp["spoken_text"], "测试播报");
+
+    server.stop().await;
+    pipeline.stop().await;
+}
+
+#[tokio::test]
+async fn test_prompt_audio_is_cached_and_camera_captures_in_parallel() {
+    struct CountingTTS {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl TTSEngine for CountingTTS {
+        fn name(&self) -> &str {
+            "counting_tts"
+        }
+        async fn synthesize(&self, text: &str) -> Result<TTSAudio, TTSError> {
+            self.calls.lock().unwrap().push(text.to_owned());
+            Ok(TTSAudio {
+                data: pcm16_to_wav(&[0u8; 32], 16000, 1),
+                format: AudioFormat::Wav,
+                sample_rate: 16000,
+                channels: 1,
+            })
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let cfg = AppConfig {
+        announce_before_scan: true,
+        scanning_prompt_text: "收到，马上识别。".into(),
+        trigger_cooldown_s: 0.0,
+        ..Default::default()
+    };
+
+    let mic = Arc::new(FakeMic::new());
+    let mut cam_inner = FakeCamera::new();
+    cam_inner.events = Some(events.clone());
+    let cam = Arc::new(cam_inner);
+
+    let mut spk_inner = FakeSpeaker::new();
+    spk_inner.delay = Duration::from_millis(250);
+    spk_inner.events = Some(events.clone());
+    let spk = Arc::new(spk_inner);
+
+    let rec = Arc::new(CustomRecognizer {
+        gate: "H22".into(),
+        flight: "AC2505".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let tts = Arc::new(CountingTTS {
+        calls: Mutex::new(Vec::new()),
+    });
+
+    let pipeline = TicketAssistantPipeline::with_components(
+        cfg,
+        mic,
+        cam,
+        spk,
+        rec,
+        None,
+        tts.clone(),
+    );
+
+    pipeline
+        .trigger_ticket_scan("test1", None, None, false, None)
+        .await
+        .unwrap();
+    pipeline
+        .trigger_ticket_scan("test2", None, None, false, None)
+        .await
+        .unwrap();
+
+    let prompt_count = tts
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.as_str() == "收到，马上识别。")
+        .count();
+    assert_eq!(prompt_count, 1);
+
+    let ev = events.lock().unwrap();
+    let capture_t = ev
+        .iter()
+        .find(|(name, _)| *name == "capture_start")
+        .unwrap()
+        .1;
+    let first_play_end_t = ev.iter().find(|(name, _)| *name == "play_end").unwrap().1;
+    assert!(capture_t < first_play_end_t);
+}
+
+#[test]
+fn test_xlsx_lounge_catalog_parsing() {
+    let tmp = TempDir::new().unwrap();
+    let xlsx_path = tmp.path().join("test_lounge.xlsx");
+    {
+        let file = std::fs::File::create(&xlsx_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+
+        zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+        zw.write_all(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <si><t>起点位置</t></si>
+  <si><t>V17休息室（国内）</t></si>
+  <si><t>414</t></si>
+  <si><t>120米</t></si>
+  <si><t>中转柜台</t></si>
+</sst>"#
+                .as_bytes(),
+        )
+        .unwrap();
+
+        zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zw.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="B1" t="s"><v>0</v></c></row>
+    <row r="2">
+      <c r="B2" t="s"><v>1</v></c>
+      <c r="C2" t="s"><v>2</v></c>
+      <c r="D2" t="s"><v>3</v></c>
+      <c r="F2" t="s"><v>4</v></c>
+      <c r="G2"><v>150</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+
+    let cat = LoungeDistanceCatalog::from_file(Some(&xlsx_path), "V17", 75.0);
+    assert_eq!(cat.lounge_ids(), vec!["V17"]);
+    assert_eq!(cat.gate_count(), 1);
+    let g = cat.lookup_gate("414", None).unwrap();
+    assert_eq!(g.distance_m, 120);
+    let lm = cat.lookup_landmark("中转柜台", None).unwrap();
+    assert_eq!(lm.distance_m, 150);
+}
+
+#[tokio::test]
+#[ignore = "requires live internet access to Microsoft Edge-TTS"]
+async fn test_live_edge_tts_and_symphonia_decode() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let cfg = microduck_ticket_assistant::config::TTSConfig::default();
+    let engine = microduck_ticket_assistant::tts::EdgeTTSEngine::new(cfg);
+    let audio = engine
+        .synthesize("收到，正在识别机票信息，请稍候。")
+        .await
+        .expect("live edge-tts synthesis failed");
+    assert_eq!(audio.format, AudioFormat::Mp3);
+    assert!(audio.data.len() > 5000, "unexpectedly small mp3: {}", audio.data.len());
+
+    let (pcm, rate, ch) =
+        microduck_ticket_assistant::hardware::speaker::decode_mp3_symphonia(&audio.data)
+            .expect("symphonia mp3 decode failed");
+    assert_eq!(rate, 24000);
+    assert_eq!(ch, 1);
+    assert!(pcm.len() > 40000, "unexpectedly small pcm: {}", pcm.len());
+}

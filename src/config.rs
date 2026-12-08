@@ -1,0 +1,599 @@
+//! Configuration model (.env + JSON + environment variable overrides).
+//! Keeps 100% backward compatibility with the existing on-device `config.json` and `.env`.
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("读取配置文件失败 ({path}): {source}")]
+    Read {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("解析 JSON 配置文件失败 ({path}): {source}")]
+    Parse {
+        path: String,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+/// Load simple KEY=VALUE lines from a `.env` file into a map without mutating process env
+/// (and optionally apply to the lookup table where process env takes precedence).
+pub fn parse_dotenv_file(path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return map;
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let mut value = v.trim();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = &value[1..value.len() - 1];
+        }
+        if !key.is_empty() {
+            map.entry(key.to_owned()).or_insert_with(|| value.to_owned());
+        }
+    }
+    map
+}
+
+struct EnvLookup {
+    dotenv: HashMap<String, String>,
+}
+
+impl EnvLookup {
+    fn get(&self, name: &str) -> Option<String> {
+        if let Ok(val) = env::var(name) {
+            return Some(val);
+        }
+        self.dotenv.get(name).cloned()
+    }
+
+    fn string(&self, name: &str, default: String) -> String {
+        match self.get(name) {
+            Some(v) => v,
+            None => default,
+        }
+    }
+
+    fn bool(&self, name: &str, default: bool) -> bool {
+        match self.get(name) {
+            Some(raw) if !raw.trim().is_empty() => matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ),
+            _ => default,
+        }
+    }
+
+    fn usize(&self, name: &str, default: usize) -> usize {
+        match self.get(name) {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse().unwrap_or(default),
+            _ => default,
+        }
+    }
+
+    fn u16(&self, name: &str, default: u16) -> u16 {
+        match self.get(name) {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse().unwrap_or(default),
+            _ => default,
+        }
+    }
+
+    fn f64(&self, name: &str, default: f64) -> f64 {
+        match self.get(name) {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse().unwrap_or(default),
+            _ => default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub voice_device_json: String,
+    pub alsa_device: String,
+    pub mic_sample_rate: u32,
+    pub mic_channels: u16,
+    /// `aic3104` HAT wires `Mic3R` to Right PGA only (`"right"` | `"left"` | `"mono"`).
+    pub mic_capture_channel: String,
+    /// `0..=119` (74 ≈ +37 dB on `aic3104`); `<= 0` disables auto-setting.
+    pub mic_pga_volume: i32,
+    /// Enable `aic3104` hardware ADC HPF (`0.0045xFs`) to kill DC offset.
+    pub mic_enable_hpf: bool,
+    pub mic_frame_ms: u32,
+    pub speaker_sample_rate: u32,
+    pub speaker_channels: u16,
+    pub vad_enabled: bool,
+    /// `"auto"` (Silero neural VAD if ONNX Runtime available, else energy) | `"silero"` | `"energy"`.
+    pub vad_backend: String,
+    /// Optional external `silero_vad.onnx` path; empty uses embedded official model.
+    pub vad_model_path: String,
+    pub vad_speech_prob_start: f32,
+    pub vad_speech_prob_sustain: f32,
+    pub vad_min_speech_chunks: usize,
+    pub vad_min_rms: f64,
+    pub vad_noise_multiplier: f64,
+    pub vad_sustain_ratio: f64,
+    pub vad_start_frames: usize,
+    pub vad_silence_ms: u32,
+    pub vad_min_speech_ms: u32,
+    pub vad_max_speech_ms: u32,
+    pub vad_preroll_ms: u32,
+    pub mic_warmup_s: f64,
+    pub post_speak_cooldown_s: f64,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            voice_device_json: "/opt/robot/feetech-ft5-r5/voice-device.json".into(),
+            alsa_device: String::new(),
+            mic_sample_rate: 16000,
+            mic_channels: 1,
+            mic_capture_channel: "right".into(),
+            mic_pga_volume: 74,
+            mic_enable_hpf: true,
+            mic_frame_ms: 20,
+            speaker_sample_rate: 24000,
+            speaker_channels: 1,
+            vad_enabled: true,
+            vad_backend: "auto".into(),
+            vad_model_path: String::new(),
+            vad_speech_prob_start: 0.60,
+            vad_speech_prob_sustain: 0.35,
+            vad_min_speech_chunks: 4,
+            vad_min_rms: 0.015,
+            vad_noise_multiplier: 1.65,
+            vad_sustain_ratio: 0.72,
+            vad_start_frames: 3,
+            vad_silence_ms: 600,
+            vad_min_speech_ms: 280,
+            vad_max_speech_ms: 6000,
+            vad_preroll_ms: 500,
+            mic_warmup_s: 0.8,
+            post_speak_cooldown_s: 0.7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraConfig {
+    pub frame_url: String,
+    pub signalling_url: String,
+    pub capture_state_path: String,
+    pub media_socket_path: String,
+    pub keep_alive: bool,
+    pub stream_fps: f64,
+    pub burst_frames: usize,
+    pub burst_interval_s: f64,
+    pub cold_wake_timeout_s: f64,
+    pub ae_settle_limit_s: f64,
+    pub ae_min_cold_s: f64,
+}
+
+impl Default for CameraConfig {
+    fn default() -> Self {
+        Self {
+            frame_url: "http://127.0.0.1:8080/frame".into(),
+            signalling_url: "ws://127.0.0.1:8443".into(),
+            capture_state_path: "/run/mediad/capture.json".into(),
+            media_socket_path: "/run/mediad/media.sock".into(),
+            keep_alive: false,
+            stream_fps: 1.0,
+            burst_frames: 2,
+            burst_interval_s: 0.35,
+            cold_wake_timeout_s: 6.0,
+            ae_settle_limit_s: 2.5,
+            ae_min_cold_s: 1.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// `"auto"` | `"aliyun_app"` | `"aliyun_vl"` | `"aliyun_placeholder"`
+    pub provider: String,
+    pub api_key: String,
+    pub app_id: String,
+    pub workspace_id: String,
+    pub endpoint: String,
+    pub vl_endpoint: String,
+    pub vl_model: String,
+    pub max_images: usize,
+    pub system_prompt: String,
+    pub timeout_s: f64,
+    pub demo_mode: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            provider: "auto".into(),
+            api_key: String::new(),
+            app_id: String::new(),
+            workspace_id: String::new(),
+            endpoint: "https://dashscope.aliyuncs.com/api/v1/apps/{app_id}/completion".into(),
+            vl_endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+                .into(),
+            vl_model: "qwen3-vl-plus".into(),
+            max_images: 1,
+            system_prompt: concat!(
+                "你是机场贵宾休息室机票识别语音助手。请仔细查看图片中的机票、登机牌或行程单，提取关键信息。",
+                "优先以纯 JSON 输出（不要额外解释）：",
+                r#"{"recognized":true,"passenger_name":"","airline":"","flight_number":"","flight_date":"","departure_airport":"","arrival_airport":"","terminal":"","gate":"","boarding_time":"","departure_time":"","seat":"","speech_text":"播报文案"}。"#,
+                "播报文案要求：必须以「尊敬的XX旅客您好」开头（无姓名则「尊敬的旅客您好」），",
+                "只播报航班号、航站楼、登机口和登机/起飞时间，严禁播报出发地、到达地（从哪飞哪）和座位号。",
+                "如果画面里没有清晰机票或无法辨认，请返回 recognized=false 并在 speech_text 中礼貌提示用户对准机票重试。"
+            )
+            .into(),
+            timeout_s: 30.0,
+            demo_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ASRConfig {
+    pub provider: String,
+    pub api_key: String,
+    pub endpoint: String,
+    pub model: String,
+    pub timeout_s: f64,
+    pub keyword_required: bool,
+    pub keywords: Vec<String>,
+}
+
+impl Default for ASRConfig {
+    fn default() -> Self {
+        Self {
+            provider: "auto".into(),
+            api_key: String::new(),
+            endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".into(),
+            model: "qwen3-omni-flash".into(),
+            timeout_s: 12.0,
+            keyword_required: true,
+            keywords: vec![
+                "机票".into(),
+                "登机牌".into(),
+                "航班".into(),
+                "登机口".into(),
+                "查票".into(),
+                "看票".into(),
+                "扫票".into(),
+                "识别".into(),
+                "座位号".into(),
+                "小鸭".into(),
+                "boarding pass".into(),
+                "ticket".into(),
+                "flight".into(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TTSConfig {
+    pub provider: String,
+    pub edge_voice: String,
+    pub edge_rate: String,
+    pub edge_volume: String,
+    pub aliyun_api_key: String,
+    pub aliyun_workspace_id: String,
+    pub aliyun_ws_url: String,
+    pub aliyun_model: String,
+    pub aliyun_voice: String,
+    pub timeout_s: f64,
+}
+
+impl Default for TTSConfig {
+    fn default() -> Self {
+        Self {
+            provider: "edge".into(),
+            edge_voice: "zh-CN-XiaoxiaoNeural".into(),
+            edge_rate: "+0%".into(),
+            edge_volume: "+0%".into(),
+            aliyun_api_key: String::new(),
+            aliyun_workspace_id: String::new(),
+            aliyun_ws_url: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".into(),
+            aliyun_model: "cosyvoice-v1".into(),
+            aliyun_voice: "longxiaochun".into(),
+            timeout_s: 20.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoungeConfig {
+    pub enabled: bool,
+    pub current_lounge: String,
+    pub data_path: String,
+    pub walk_speed_m_per_min: f64,
+}
+
+impl Default for LoungeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            current_lounge: "V17".into(),
+            data_path: String::new(),
+            walk_speed_m_per_min: 75.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: "0.0.0.0".into(),
+            port: 8095,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub audio: AudioConfig,
+    pub camera: CameraConfig,
+    pub agent: AgentConfig,
+    pub asr: ASRConfig,
+    pub tts: TTSConfig,
+    pub lounge: LoungeConfig,
+    pub server: ServerConfig,
+    pub trigger_cooldown_s: f64,
+    pub announce_before_scan: bool,
+    pub scanning_prompt_text: String,
+    pub voice_ack_cue_enabled: bool,
+    pub voice_ack_cue_volume: f64,
+    pub save_artifacts_dir: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            audio: AudioConfig::default(),
+            camera: CameraConfig::default(),
+            agent: AgentConfig::default(),
+            asr: ASRConfig::default(),
+            tts: TTSConfig::default(),
+            lounge: LoungeConfig::default(),
+            server: ServerConfig::default(),
+            trigger_cooldown_s: 2.0,
+            announce_before_scan: true,
+            scanning_prompt_text: "收到，正在识别机票信息，请稍候。".into(),
+            voice_ack_cue_enabled: true,
+            voice_ack_cue_volume: 0.12,
+            save_artifacts_dir: String::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Produce a redacted copy safe for exposing on `GET /health`.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        if !copy.agent.api_key.is_empty() {
+            copy.agent.api_key = "***".into();
+        }
+        if !copy.asr.api_key.is_empty() {
+            copy.asr.api_key = "***".into();
+        }
+        if !copy.tts.aliyun_api_key.is_empty() {
+            copy.tts.aliyun_api_key = "***".into();
+        }
+        copy
+    }
+}
+
+/// Load configuration from optional `.env` + JSON file and apply environment variable overrides.
+pub fn load_config(
+    config_path: Option<&Path>,
+    env_file: Option<&Path>,
+) -> Result<AppConfig, ConfigError> {
+    let mut dotenv = HashMap::new();
+    if let Some(ef) = env_file {
+        dotenv = parse_dotenv_file(ef);
+    } else {
+        if let Some(cfg_path) = config_path
+            && let Some(parent) = cfg_path.canonicalize().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            dotenv.extend(parse_dotenv_file(&parent.join(".env")));
+        }
+        if let Ok(cwd) = env::current_dir() {
+            for (k, v) in parse_dotenv_file(&cwd.join(".env")) {
+                dotenv.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    let mut cfg = if let Some(path) = config_path {
+        let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+        serde_json::from_str::<AppConfig>(&raw).map_err(|source| ConfigError::Parse {
+            path: path.display().to_string(),
+            source,
+        })?
+    } else {
+        AppConfig::default()
+    };
+
+    apply_env_overrides(&mut cfg, &EnvLookup { dotenv });
+    Ok(cfg)
+}
+
+fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
+    cfg.audio.alsa_device = env.string("HAT_ALSA_DEVICE", cfg.audio.alsa_device.clone());
+    cfg.audio.vad_enabled = env.bool("VAD_ENABLED", cfg.audio.vad_enabled);
+    cfg.audio.vad_backend = env.string("VAD_BACKEND", cfg.audio.vad_backend.clone());
+    cfg.audio.vad_model_path = env.string("VAD_MODEL_PATH", cfg.audio.vad_model_path.clone());
+    cfg.audio.vad_min_rms = env.f64("VAD_MIN_RMS", cfg.audio.vad_min_rms);
+    cfg.audio.vad_noise_multiplier =
+        env.f64("VAD_NOISE_MULTIPLIER", cfg.audio.vad_noise_multiplier);
+
+    cfg.camera.frame_url = env.string("CAMERA_FRAME_URL", cfg.camera.frame_url.clone());
+    cfg.camera.signalling_url =
+        env.string("CAMERA_SIGNALLING_URL", cfg.camera.signalling_url.clone());
+    cfg.camera.keep_alive = env.bool("CAMERA_KEEP_ALIVE", cfg.camera.keep_alive);
+    cfg.camera.burst_frames = env.usize("CAMERA_BURST_FRAMES", cfg.camera.burst_frames);
+
+    let dashscope_key = env.get("DASHSCOPE_API_KEY").unwrap_or_default();
+
+    cfg.agent.provider = env.string("AGENT_PROVIDER", cfg.agent.provider.clone());
+    cfg.agent.api_key = env.string(
+        "ALIYUN_AGENT_API_KEY",
+        if !dashscope_key.is_empty() {
+            dashscope_key.clone()
+        } else {
+            cfg.agent.api_key.clone()
+        },
+    );
+    cfg.agent.app_id = env.string("ALIYUN_AGENT_APP_ID", cfg.agent.app_id.clone());
+    cfg.agent.workspace_id = env.string("ALIYUN_WORKSPACE_ID", cfg.agent.workspace_id.clone());
+    cfg.agent.endpoint = env.string("ALIYUN_AGENT_ENDPOINT", cfg.agent.endpoint.clone());
+    cfg.agent.vl_endpoint = env.string("ALIYUN_VL_ENDPOINT", cfg.agent.vl_endpoint.clone());
+    cfg.agent.vl_model = env.string("ALIYUN_VL_MODEL", cfg.agent.vl_model.clone());
+    cfg.agent.max_images = env.usize("ALIYUN_MAX_IMAGES", cfg.agent.max_images);
+    cfg.agent.timeout_s = env.f64("ALIYUN_AGENT_TIMEOUT_S", cfg.agent.timeout_s);
+    cfg.agent.demo_mode = env.bool("AGENT_DEMO_MODE", cfg.agent.demo_mode);
+
+    cfg.asr.provider = env.string("ASR_PROVIDER", cfg.asr.provider.clone());
+    let asr_fallback = if !dashscope_key.is_empty() {
+        dashscope_key.clone()
+    } else if !cfg.agent.api_key.is_empty() {
+        cfg.agent.api_key.clone()
+    } else {
+        cfg.asr.api_key.clone()
+    };
+    cfg.asr.api_key = env.string("ALIYUN_ASR_API_KEY", asr_fallback);
+    cfg.asr.model = env.string("ALIYUN_ASR_MODEL", cfg.asr.model.clone());
+    cfg.asr.keyword_required = env.bool("ASR_KEYWORD_REQUIRED", cfg.asr.keyword_required);
+    if let Some(raw_kw) = env.get("TRIGGER_KEYWORDS") {
+        let trimmed = raw_kw.trim();
+        if !trimmed.is_empty() {
+            cfg.asr.keywords = trimmed
+                .replace('，', ",")
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+
+    cfg.tts.provider = env.string("TTS_PROVIDER", cfg.tts.provider.clone());
+    cfg.tts.edge_voice = env.string("EDGE_TTS_VOICE", cfg.tts.edge_voice.clone());
+    cfg.tts.edge_rate = env.string("EDGE_TTS_RATE", cfg.tts.edge_rate.clone());
+    cfg.tts.aliyun_api_key = env.string(
+        "ALIYUN_TTS_API_KEY",
+        if !dashscope_key.is_empty() {
+            dashscope_key
+        } else {
+            cfg.tts.aliyun_api_key.clone()
+        },
+    );
+    cfg.tts.aliyun_workspace_id = env.string(
+        "ALIYUN_WORKSPACE_ID",
+        if !cfg.agent.workspace_id.is_empty() {
+            cfg.agent.workspace_id.clone()
+        } else {
+            cfg.tts.aliyun_workspace_id.clone()
+        },
+    );
+    cfg.tts.aliyun_ws_url = env.string("ALIYUN_TTS_WS_URL", cfg.tts.aliyun_ws_url.clone());
+    cfg.tts.aliyun_model = env.string("ALIYUN_TTS_MODEL", cfg.tts.aliyun_model.clone());
+    cfg.tts.aliyun_voice = env.string("ALIYUN_TTS_VOICE", cfg.tts.aliyun_voice.clone());
+
+    cfg.lounge.enabled = env.bool("LOUNGE_ENABLED", cfg.lounge.enabled);
+    cfg.lounge.current_lounge = env.string("LOUNGE_CURRENT", cfg.lounge.current_lounge.clone());
+    cfg.lounge.data_path = env.string("LOUNGE_DATA_PATH", cfg.lounge.data_path.clone());
+    cfg.lounge.walk_speed_m_per_min =
+        env.f64("LOUNGE_WALK_SPEED", cfg.lounge.walk_speed_m_per_min);
+
+    cfg.server.enabled = env.bool("HTTP_SERVER_ENABLED", cfg.server.enabled);
+    cfg.server.host = env.string("HTTP_SERVER_HOST", cfg.server.host.clone());
+    cfg.server.port = env.u16("HTTP_SERVER_PORT", cfg.server.port);
+
+    cfg.announce_before_scan = env.bool("ANNOUNCE_BEFORE_SCAN", cfg.announce_before_scan);
+    cfg.voice_ack_cue_enabled = env.bool("VOICE_ACK_CUE_ENABLED", cfg.voice_ack_cue_enabled);
+    cfg.voice_ack_cue_volume = env.f64("VOICE_ACK_CUE_VOLUME", cfg.voice_ack_cue_volume);
+    cfg.save_artifacts_dir = env.string("SAVE_ARTIFACTS_DIR", cfg.save_artifacts_dir.clone());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_dotenv_loading_and_redaction() {
+        let tmp = TempDir::new().unwrap();
+        let env_path = tmp.path().join(".env");
+        fs::write(
+            &env_path,
+            "# comment\nDASHSCOPE_API_KEY='sk-from-dotenv'\nALIYUN_AGENT_APP_ID=\"app-from-dotenv\"\nLOUNGE_CURRENT=V17\n",
+        )
+        .unwrap();
+
+        let cfg = load_config(None, Some(&env_path)).unwrap();
+        // If host shell happens not to set DASHSCOPE_API_KEY, dotenv provides it.
+        if env::var("DASHSCOPE_API_KEY").is_err() {
+            assert_eq!(cfg.agent.api_key, "sk-from-dotenv");
+            assert_eq!(cfg.asr.api_key, "sk-from-dotenv");
+            assert_eq!(cfg.tts.aliyun_api_key, "sk-from-dotenv");
+        }
+        if env::var("ALIYUN_AGENT_APP_ID").is_err() {
+            assert_eq!(cfg.agent.app_id, "app-from-dotenv");
+        }
+        let redacted = cfg.redacted();
+        assert_eq!(redacted.agent.api_key, "***");
+        assert_eq!(redacted.asr.api_key, "***");
+        assert_eq!(redacted.tts.aliyun_api_key, "***");
+    }
+
+    #[test]
+    fn test_config_example_json_parses_cleanly() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.json");
+        let tmp = TempDir::new().unwrap();
+        let empty_env = tmp.path().join(".env");
+        let cfg = load_config(Some(&path), Some(&empty_env)).unwrap();
+        assert_eq!(cfg.audio.mic_capture_channel, "right");
+        assert_eq!(cfg.audio.mic_pga_volume, 74);
+        assert_eq!(cfg.lounge.current_lounge, "V17");
+        assert_eq!(cfg.server.port, 8095);
+        assert_eq!(cfg.agent.vl_model, "qwen3-vl-plus");
+    }
+}

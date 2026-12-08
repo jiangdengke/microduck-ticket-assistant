@@ -1,0 +1,42 @@
+[package]
+name = "microduck-ticket-assistant"
+version = "0.2.0"
+edition = "2024"
+description = "On-device Microduck (Radxa ZERO 3W) flight ticket voice & vision assistant"
+license = "MIT"
+
+[[bin]]
+name = "ticket-assistant"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+http = "1"
+libloading = "0.8"
+# Same pinned `ort` crate & dynamic loader strategy used by Microduck's official `robotd`,
+# reusing the board's preinstalled `libonnxruntime.so` with zero C++ cross-compile deps.
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic"] }
+quick-xml = "0.37"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

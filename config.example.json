@@ -9,6 +9,7 @@
     "speaker_sample_rate": 24000,
     "vad_enabled": true,
     "vad_backend": "auto",
+    "vad_model_path": "",
     "vad_speech_prob_start": 0.60,
     "vad_speech_prob_sustain": 0.35,
     "vad_min_speech_chunks": 4,
@@ -66,6 +67,7 @@
     "provider": "edge",
     "edge_voice": "zh-CN-XiaoxiaoNeural",
     "edge_rate": "+0%",
+    "aliyun_ws_url": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
     "aliyun_model": "cosyvoice-v1",
     "aliyun_voice": "longxiaochun"
   },
