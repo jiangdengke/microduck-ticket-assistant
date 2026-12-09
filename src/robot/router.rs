@@ -101,7 +101,8 @@ const ROUTER_SYSTEM_PROMPT: &str = concat!(
     "9. 连续多步动作连招（如“先坐下，然后翻滚一下，然后再坐下”“点头后往前走两步再转一圈”）-> 调用 run_sequence，按顺序把每步填入 steps 数组（例如 [{\"tool\":\"sit_down\",\"arguments\":{}}, {\"tool\":\"perform_skill\",\"arguments\":{\"skill\":\"roulade\"}}, {\"tool\":\"sit_down\",\"arguments\":{}}]）；单步动作不要用 run_sequence，直接调单个工具。\n",
     "10. 明确要求上力/使能/回HOME/开机启动运动（如“小鸭使能”“小鸭开机”“小鸭启动”“开始干活”“上力站好”“回HOME”）-> 调用 enable_robot；注意：若只是陈述、询问或讨论使能（如“它现在还没有使能”“怎么使能”“使能了吗”），严禁调用 enable_robot，必须调用 stay_silent。\n",
     "11. 明确要求卸力/取消使能/关闭力矩/放松休息（如“小鸭卸力”“卸力”“取消使能”“小鸭休息”“小鸭下班”“放松休息”）-> 调用 relax_robot。\n",
-    "12. 与机票和机器人动作都无关的旁人闲聊、环境杂音、仅呼叫名字或听不清的残缺疑问句（如“嗯”“小鸭子”“小鸭子吗”“取消什么”“今天吃什么”）-> 必须调用 stay_silent，保持安静不打扰。"
+    "12. 当工具列表中提供了 chat_react 时：人类正常聊天、闲谈、感叹、提问、开玩笑、分享事情（非查机票、非明确命令小鸭做动作）-> 调用 chat_react，根据说话语气选一个贴切的轻微附和表情（思考/分析/疑问用 mmh 或 curious，调侃/开玩笑用 mock，开心/好玩用 laugh 或 excited，赞同/总结用 yes，遗憾/抱怨用 sad，否定用 no，吐槽较劲用 defiant）。\n",
+    "13. 环境杂音、无意义单字语气词（如“嗯”“啊”“哦”“喂”）、仅呼叫名字或听不清的残缺词，以及讨论/询问使能状态（如“它现在还没有使能”“怎么使能”）-> 必须调用 stay_silent，保持安静不打扰。"
 );
 
 pub struct BailianActionRouter {
@@ -160,7 +161,12 @@ impl ActionRouter for BailianActionRouter {
             ));
         }
 
-        let tools = catalog.to_openai_tools(head_rad, true, self.config.allow_voice_enable);
+        let tools = catalog.to_openai_tools(
+            head_rad,
+            true,
+            self.config.allow_voice_enable,
+            self.config.chat_react_enabled,
+        );
         let is_dashscope = self
             .config
             .router_endpoint

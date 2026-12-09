@@ -95,7 +95,11 @@
     "router_timeout_s": 15.0,
     "head_rad": 2.5,
     "sequence_step_pause_s": 0.35,
-    "sequence_sit_settle_s": 1.2
+    "sequence_sit_settle_s": 1.2,
+    "chat_react_enabled": true,
+    "chat_react_silent": false,
+    "chat_react_cooldown_s": 6.0,
+    "chat_react_min_chars": 3
   },
   "server": {
     "enabled": true,

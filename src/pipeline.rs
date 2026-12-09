@@ -84,6 +84,12 @@ fn is_generic_wake_keyword(kw: &str) -> bool {
     matches!(kw.trim(), "小鸭" | "识别")
 }
 
+fn effective_chat_chars(text: &str) -> usize {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && !"。！？，、；：“”‘’（）【】《》—…·".contains(*c))
+        .count()
+}
+
 fn format_denied_speech(reason: &str, allow_voice_enable: bool) -> &'static str {
     if reason.contains("尚未回 HOME")
         || reason.contains("舵机力矩")
@@ -132,6 +138,7 @@ pub struct TicketAssistantPipeline {
     prompt_cache: Mutex<Option<(String, TTSAudio)>>,
     ack_tone_pcm: Vec<u8>,
     last_trigger_mono: StdMutex<Option<Instant>>,
+    last_chat_react_mono: StdMutex<Option<Instant>>,
     started: AtomicBool,
 }
 
@@ -255,6 +262,7 @@ impl TicketAssistantPipeline {
             prompt_cache: Mutex::new(None),
             ack_tone_pcm,
             last_trigger_mono: StdMutex::new(None),
+            last_chat_react_mono: StdMutex::new(None),
             started: AtomicBool::new(false),
         })
     }
@@ -1291,6 +1299,47 @@ impl TicketAssistantPipeline {
                                 Err(e) => {
                                     warn!("语音触发卸力失败: {e}");
                                 }
+                            }
+                            return;
+                        }
+                        if tool == "chat_react" {
+                            if !self.config.robot.chat_react_enabled {
+                                debug!("聊天附和表情已关闭，静默忽略");
+                                return;
+                            }
+                            let eff_chars = effective_chat_chars(&transcript);
+                            if eff_chars < self.config.robot.chat_react_min_chars {
+                                debug!(
+                                    "语音内容过短（{}字 < {}），跳过聊天附和表情: {:?}",
+                                    eff_chars, self.config.robot.chat_react_min_chars, transcript
+                                );
+                                return;
+                            }
+                            if let Ok(slot) = self.last_chat_react_mono.lock()
+                                && let Some(prev) = *slot
+                                && prev.elapsed().as_secs_f64()
+                                    < self.config.robot.chat_react_cooldown_s
+                            {
+                                debug!(
+                                    "聊天附和表情处于冷却期（{:.1}s），跳过本次附和",
+                                    self.config.robot.chat_react_cooldown_s
+                                );
+                                return;
+                            }
+                            // Never nag aloud when unhomed/disabled during casual human chat!
+                            if !gate.readiness().await.motion_ready {
+                                debug!("正常聊天附和跳过：机器人当前未使能（静默不打扰）");
+                                return;
+                            }
+                            if let Ok(mut slot) = self.last_chat_react_mono.lock() {
+                                *slot = Some(Instant::now());
+                            }
+                            match self.execute_robot_tool("chat_react", &arguments).await {
+                                Ok(rec) => info!(
+                                    "聊天微表情附和完成: {} ({:?})",
+                                    rec.message, transcript
+                                ),
+                                Err(e) => debug!("聊天微表情附和跳过（静默不播报）: {e}"),
                             }
                             return;
                         }

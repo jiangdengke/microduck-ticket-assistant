@@ -42,6 +42,18 @@ const ALLOWED_EXPRESSIONS: &[&str] = &[
     "defiant",
     "impatient",
 ];
+/// Gentle, non-seating expressions safe for ambient chat backchannel reactions.
+pub const ALLOWED_CHAT_REACT_EXPRESSIONS: &[&str] = &[
+    "curious",
+    "mmh",
+    "yes",
+    "mock",
+    "laugh",
+    "excited",
+    "sad",
+    "no",
+    "defiant",
+];
 const PADD_LEASE_TTL_MS: u64 = 750;
 const PADD_LEASE_MAX_FUTURE_MS: u64 = 1500;
 const PADD_LEASE_MAX_ACTION_SECS: u64 = 20;
@@ -561,6 +573,7 @@ impl RobotCatalog {
         head_rad: f64,
         include_ticket_scan: bool,
         allow_voice_enable: bool,
+        chat_react_enabled: bool,
     ) -> Vec<Value> {
         let mut tools = Vec::new();
         let make_tool = |name: &str, desc: &str, properties: Value, required: Vec<&str>| {
@@ -785,9 +798,39 @@ impl RobotCatalog {
             vec![],
         ));
 
+        if chat_react_enabled && !self.expressions.is_empty() {
+            let react_entries: Vec<&ExpressionEntry> = self
+                .expressions
+                .iter()
+                .filter(|e| ALLOWED_CHAT_REACT_EXPRESSIONS.contains(&e.name.as_str()))
+                .collect();
+            if !react_entries.is_empty() {
+                let names: Vec<&str> = react_entries.iter().map(|e| e.name.as_str()).collect();
+                let meanings = react_entries
+                    .iter()
+                    .map(|e| format!("{}={}（{}）", e.name, e.label, e.meaning))
+                    .collect::<Vec<_>>()
+                    .join("；");
+                tools.push(make_tool(
+                    "chat_react",
+                    &format!(
+                        "在人类正常聊天、感叹、提问或闲聊（非机票查票、非明确点名做动作）时，用一个轻微官方表情生动附和。可选值：{meanings}"
+                    ),
+                    json!({
+                        "emotion": {
+                            "type": "string",
+                            "enum": names,
+                            "description": "贴合聊天语境的轻微附和表情"
+                        }
+                    }),
+                    vec!["emotion"],
+                ));
+            }
+        }
+
         tools.push(make_tool(
             "stay_silent",
-            "当用户只是无关闲聊、背景噪音、自言自语或未发出查机票/控制小鸭动作的指令时调用，保持安静不做任何动作。",
+            "当声音只是环境杂音、无意义单字语气词（嗯/啊/哦）、听不清的片段，或仅讨论/询问使能状态时调用，保持安静不做任何动作。",
             json!({}),
             vec![],
         ));
@@ -1111,6 +1154,9 @@ impl RobotActionGate {
         if self.config.mute_expressions {
             return false;
         }
+        if tool == "chat_react" {
+            return !self.config.chat_react_silent;
+        }
         if tool == "express_emotion" {
             return true;
         }
@@ -1172,6 +1218,17 @@ impl RobotActionGate {
         name: &str,
         lease: &Option<PaddInputLease>,
     ) -> Result<ActionExecutionRecord, RobotError> {
+        self.run_expression_with_options(name, false, "express_emotion", lease)
+            .await
+    }
+
+    async fn run_expression_with_options(
+        &self,
+        name: &str,
+        force_silent: bool,
+        record_tool: &str,
+        lease: &Option<PaddInputLease>,
+    ) -> Result<ActionExecutionRecord, RobotError> {
         let catalog = self.catalog();
         let row = catalog
             .expressions
@@ -1180,7 +1237,7 @@ impl RobotActionGate {
             .cloned()
             .ok_or_else(|| RobotError::Denied(format!("未知的官方表情：{name}")))?;
 
-        let silent = row.silent || self.config.mute_expressions;
+        let silent = force_silent || row.silent || self.config.mute_expressions;
         let skill = if silent { &row.silent_skill } else { &row.skill };
         let receipt = self.send_checked("robot.do", json!({ "skill": skill })).await?;
         let req_id = receipt
@@ -1216,12 +1273,17 @@ impl RobotActionGate {
                 }
                 match status.get("phase").and_then(|v| v.as_str()).unwrap_or("") {
                     "completed" => {
+                        let msg = if record_tool == "chat_react" {
+                            format!("聊天轻表情附和：{}", row.label)
+                        } else {
+                            format!("已播放官方表情：{}", row.label)
+                        };
                         return Ok(ActionExecutionRecord {
-                            tool: "express_emotion".into(),
+                            tool: record_tool.to_owned(),
                             arguments: json!({ "emotion": name }),
                             accepted: true,
                             status: "completed".into(),
-                            message: format!("已播放官方表情：{}", row.label),
+                            message: msg,
                             audible: !silent,
                         });
                     }
@@ -1418,6 +1480,24 @@ impl RobotActionGate {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| RobotError::Denied("缺少 emotion 参数".into()))?;
                     self.run_expression(name, &lease).await
+                }
+                "chat_react" => {
+                    let name = args
+                        .get("emotion")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| RobotError::Denied("缺少 emotion 参数".into()))?;
+                    if !ALLOWED_CHAT_REACT_EXPRESSIONS.contains(&name) {
+                        return Err(RobotError::Denied(format!(
+                            "表情 {name} 不在轻微聊天附和白名单中"
+                        )));
+                    }
+                    self.run_expression_with_options(
+                        name,
+                        self.config.chat_react_silent,
+                        "chat_react",
+                        &lease,
+                    )
+                    .await
                 }
                 "perform_skill" => {
                     let skill = args
@@ -2225,7 +2305,7 @@ mod tests {
         let gate = RobotActionGate::with_rpc(cfg, rpc.clone());
         let cat = gate.refresh_catalog().await.unwrap();
 
-        let tools = cat.to_openai_tools(2.5, true, true);
+        let tools = cat.to_openai_tools(2.5, true, true, true);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
@@ -2233,11 +2313,13 @@ mod tests {
         for expected in [
             "scan_ticket",
             "express_emotion",
+            "chat_react",
             "perform_skill",
             "sit_down",
             "stand_up",
             "walk_short",
             "head_pose",
+            "run_sequence",
             "enable_robot",
             "relax_robot",
             "stay_silent",
@@ -2534,5 +2616,42 @@ mod tests {
         assert_eq!(steps_out.len(), 4);
         assert_eq!(steps_out[1]["auto_inserted"], true);
         assert_eq!(steps_out[1]["tool"], "stand_up");
+    }
+
+    #[tokio::test]
+    async fn test_chat_react_whitelist_and_silent_mode() {
+        let rpc = Arc::new(FakeRobotRpc::new(true, false));
+        let gate = RobotActionGate::with_rpc(
+            RobotConfig {
+                padd_lease_enabled: false,
+                chat_react_silent: true,
+                ..Default::default()
+            },
+            rpc.clone(),
+        );
+        gate.refresh_catalog().await.unwrap();
+
+        // Non-whitelisted expression (e.g. devastated which sits down) must be rejected
+        assert!(
+            gate.execute_tool("chat_react", &json!({"emotion": "devastated"}))
+                .await
+                .is_err()
+        );
+
+        // Allowed expression with chat_react_silent=true uses silent skill and is marked inaudible
+        assert!(!gate.is_tool_audible("chat_react", &json!({"emotion": "yes"})));
+        let rec = gate
+            .execute_tool("chat_react", &json!({"emotion": "yes"}))
+            .await
+            .unwrap();
+        assert!(rec.accepted);
+        assert_eq!(rec.tool, "chat_react");
+        assert!(!rec.audible);
+        let calls = rpc.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(m, p)| m == "robot.do" && p["skill"] == "emotion_silent_yes")
+        );
     }
 }

@@ -366,6 +366,10 @@ pub struct RobotConfig {
     pub head_rad: f64,
     pub sequence_step_pause_s: f64,
     pub sequence_sit_settle_s: f64,
+    pub chat_react_enabled: bool,
+    pub chat_react_silent: bool,
+    pub chat_react_cooldown_s: f64,
+    pub chat_react_min_chars: usize,
 }
 
 impl Default for RobotConfig {
@@ -388,6 +392,10 @@ impl Default for RobotConfig {
             head_rad: 2.5,
             sequence_step_pause_s: 0.35,
             sequence_sit_settle_s: 1.2,
+            chat_react_enabled: true,
+            chat_react_silent: false,
+            chat_react_cooldown_s: 6.0,
+            chat_react_min_chars: 3,
         }
     }
 }
@@ -637,6 +645,13 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
     ));
     cfg.robot.router_timeout_s = env.f64("ROBOT_ROUTER_TIMEOUT_S", cfg.robot.router_timeout_s);
     cfg.robot.head_rad = env.f64("ROBOT_HEAD_RAD", cfg.robot.head_rad);
+    cfg.robot.chat_react_enabled =
+        env.bool("ROBOT_CHAT_REACT_ENABLED", cfg.robot.chat_react_enabled);
+    cfg.robot.chat_react_silent = env.bool("ROBOT_CHAT_REACT_SILENT", cfg.robot.chat_react_silent);
+    cfg.robot.chat_react_cooldown_s =
+        env.f64("ROBOT_CHAT_REACT_COOLDOWN_S", cfg.robot.chat_react_cooldown_s);
+    cfg.robot.chat_react_min_chars =
+        env.usize("ROBOT_CHAT_REACT_MIN_CHARS", cfg.robot.chat_react_min_chars);
 
     cfg.server.enabled = env.bool("HTTP_SERVER_ENABLED", cfg.server.enabled);
     cfg.server.host = env.string("HTTP_SERVER_HOST", cfg.server.host.clone());

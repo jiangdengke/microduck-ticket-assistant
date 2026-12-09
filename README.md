@@ -268,6 +268,9 @@ ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 | `robot.padd_lease_enabled` | `true` | 是否遵守 `/run/padd/ai-input` 实体手柄输入租约（实体手柄操作可随时抢断 AI 动作） |
 | `robot.speak_on_denied` | `true` | 未回 HOME 或动作被安全闸门拦截时，是否语音礼貌提示原因 |
 | `robot.allow_voice_enable` | `true` | 是否允许语音明确口令脱离手柄执行两步使能（含双重防误触校验与上力前语音安全提示） |
+| `robot.chat_react_enabled` | `true` | 正常聊天时自动用轻微官方表情（思考/好奇/调皮/点头等）附和人类（未使能时静默不打扰，带冷却节流） |
+| `robot.chat_react_silent` | `false` | `true` 时聊天附和仅做无声头部微表情（不发小鸭音效） |
+| `robot.chat_react_cooldown_s` | `6.0` | 两次聊天附和微表情之间的最小冷却间隔（秒） |
 
 ---
 

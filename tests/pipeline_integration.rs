@@ -1162,3 +1162,121 @@ async fn test_voice_enable_double_guard_and_instant_relax() {
     server.stop().await;
     pipeline.stop().await;
 }
+
+#[tokio::test]
+async fn test_chat_react_quiet_when_unhomed_throttled_and_min_chars() {
+    struct ChatReactRouter;
+    #[async_trait]
+    impl ActionRouter for ChatReactRouter {
+        fn model_name(&self) -> &str {
+            "fake-chat-react"
+        }
+        async fn route(
+            &self,
+            _transcript: &str,
+            _catalog: &RobotCatalog,
+            _head_rad: f64,
+        ) -> Result<RouteDecision, RouterError> {
+            Ok(RouteDecision::RobotAction {
+                tool: "chat_react".into(),
+                arguments: json!({"emotion": "yes"}),
+                latency_ms: 15,
+            })
+        }
+    }
+
+    let mut cfg = AppConfig {
+        announce_before_scan: false,
+        voice_ack_cue_enabled: false,
+        trigger_cooldown_s: 0.0,
+        ..Default::default()
+    };
+    cfg.tts.provider = "mock".into();
+    cfg.asr.keyword_required = true;
+    cfg.robot.enabled = true;
+    cfg.robot.padd_lease_enabled = false;
+    cfg.robot.chat_react_enabled = true;
+    cfg.robot.chat_react_cooldown_s = 60.0;
+    cfg.robot.chat_react_min_chars = 3;
+
+    let mic = Arc::new(FakeMic::new());
+    let cam = Arc::new(FakeCamera::new());
+    let spk = Arc::new(FakeSpeaker::new());
+    let rec = Arc::new(CustomRecognizer {
+        gate: "414".into(),
+        flight: "CA1502".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let asr = Arc::new(FakeASR {
+        texts: Mutex::new(VecDeque::from([
+            "今天午饭吃什么好呢".into(), // 1) unhomed -> silently skipped, no speech nag
+            "嗯。".into(),               // 2) enabled but too short -> skipped
+            "今天天气真不错呀".into(),   // 3) enabled -> reacts with emotion_yes + mic suppress
+            "那我们下午去喝咖啡吧".into(), // 4) within 60s cooldown -> skipped
+        ])),
+    });
+    let tts = build_tts_engine(cfg.tts.clone()).unwrap();
+    let rpc = Arc::new(MockRobotRpc::new(false));
+    let gate = Arc::new(RobotActionGate::with_rpc(cfg.robot.clone(), rpc.clone()));
+
+    let pipeline = TicketAssistantPipeline::with_robot_components(
+        cfg,
+        mic.clone(),
+        cam,
+        spk.clone(),
+        rec,
+        Some(asr),
+        tts,
+        Some(gate),
+        Some(Arc::new(ChatReactRouter)),
+    );
+    pipeline.start(true).await.unwrap();
+
+    let seg = SpeechSegment {
+        pcm16: vec![0, 0],
+        wav_bytes: b"RIFFwav".to_vec(),
+        sample_rate: 16000,
+        channels: 1,
+        duration_s: 1.0,
+        peak_dbfs: -20.0,
+        rms_dbfs: -25.0,
+        captured_at: 1.0,
+    };
+
+    // 1) Unhomed -> silent skip, zero TTS nags, zero robot.do
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(spk.played.lock().unwrap().len(), 0);
+    assert!(!rpc.calls.lock().unwrap().iter().any(|(m, _)| m == "robot.do"));
+
+    // Enable duck
+    rpc.ready.store(true, Ordering::SeqCst);
+
+    // 2) Too short ("嗯。") -> skipped
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert!(!rpc.calls.lock().unwrap().iter().any(|(m, _)| m == "robot.do"));
+
+    // 3) Normal chat -> executes emotion_yes with echo suppression
+    pipeline.handle_voice_segment(seg.clone()).await;
+    let do_count = rpc
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p)| m == "robot.do" && p["skill"] == "emotion_yes")
+        .count();
+    assert_eq!(do_count, 1);
+    assert_eq!(*mic.suppress_events.lock().unwrap(), vec!["begin", "end"]);
+
+    // 4) Follow-up chat within cooldown -> throttled, still only 1 emotion_yes
+    pipeline.handle_voice_segment(seg).await;
+    let do_count_after = rpc
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p)| m == "robot.do" && p["skill"] == "emotion_yes")
+        .count();
+    assert_eq!(do_count_after, 1);
+
+    pipeline.stop().await;
+}
