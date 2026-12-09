@@ -24,70 +24,55 @@
 
 ```mermaid
 flowchart TD
-    subgraph S1["① 收音与智能路由"]
-        Mic["HAT 麦克风<br/>aic3104 右声道 16kHz"]
-        VAD{"Silero ONNX VAD<br/>+ 近场底噪门限"}
-        DropNoise["丢弃非人声杂音<br/>敲键盘 / 纸张 / 碰桌"]
-        VoiceSeg(["捕获有效语音段<br/>静音 600ms 切分"])
-        AckCue["轻柔提示音 叮 95ms<br/>防回声抑制 并行播放"]
+    subgraph S1["① 感知输入与意图路由"]
+        Mic["HAT 麦克风 + Silero VAD<br/>16kHz 采集 · 滤除杂音 · 并行提示音"]
         ASR["阿里云百炼 ASR<br/>qwen3-omni-flash 热词转写"]
-        FastGate{"0ms 快速通道"}
-        LLMRouter{"大模型路由<br/>Function Calling<br/>deepseek-v4.1-flash"}
-        Ignore["静默忽略闲聊 / 旁白"]
+        HTTP["局域网 HTTP :8095<br/>/trigger · /robot/* · /speak"]
+        Router(["双层意图路由<br/>0ms 快捷口令 + Function Calling（deepseek-v4.1-flash）"])
     end
 
-    HTTP["局域网 HTTP :8095<br/>/trigger /robot/enable<br/>/robot/action /robot/relax"]
-
-    subgraph S2["③ 机票识别与语音播报通道"]
-        StartScan(["并行启动机票识别"])
-        Prompt["预热缓存提示音 0ms<br/>收到，正在识别机票信息"]
-        Camera["mediad 相机按需唤醒<br/>WS 8443 + 测光 + PNG 抓拍"]
-        Agent["视觉识别模型<br/>deepseek-v4.1-flash / qwen3-vl-plus"]
-        Lounge["隐私话术模板 + V17 测距查表<br/>隐藏起降地与座位 + 步行米数耗时"]
-        TTS["原生 Rust TTS 合成<br/>Edge-TTS 或 DashScope CosyVoice"]
-        Speaker["HAT 扬声器播报<br/>Symphonia MP3 解码 + aplay<br/>播报期间抑制麦克风"]
+    subgraph S2["② 四大业务通道"]
+        Ticket["机票视觉识别<br/>mediad 抓拍 → 视觉模型<br/>隐私话术 + V17 测距查表"]
+        Custom["自定义全身编排 & 多步连招<br/>鞠躬欢迎 · 跳舞扭屁股 · 左右张望 · 害羞<br/>run_sequence 自动起坐衔接"]
+        Native["官方动作与语音使能<br/>13 表情 / 7 技能 / 行走 / 4 轴头<br/>脱离手柄两步使能 · 0ms 急停卸力"]
+        Chat["聊天微表情附和 chat_react<br/>思考 / 好奇 / 调皮 / 点头等 9 项<br/>无声冷却节流 · 未使能静默跳过"]
     end
 
-    subgraph S3["② 实体小鸭动作与使能通道（脱离手柄）"]
-        EnableFlow["语音两步使能（口令双保险）<br/>安全播报 -> robot.init 回 HOME<br/>-> robot.enable 开启策略"]
-        ActionGate["ActionGate 安全闸门<br/>HOME / 力矩 / 策略 + padd 租约<br/>有声表情自动抑制麦克风"]
-        RelaxFlow["急停卸力 robot.relax<br/>不排队立即断力矩"]
-        RobotD["robotd 原生执行<br/>13 官方表情 / 7 身体技能<br/>4 轴头部姿态 / 短距行走"]
+    subgraph S3["③ 安全闸门与双路同步输出"]
+        Speech["语音播报 + 实时张嘴对口型<br/>Edge-TTS / CosyVoice · HAT 扬声器<br/>RMS 音量包络驱动鸭嘴 · 播报抑制收音"]
+        Gate["ActionGate 安全闸门 + padd 租约<br/>HOME / 力矩校验 · 实体手柄优先抢断<br/>/run/padd/ai-input & ai-mouth"]
     end
 
-    Mic --> VAD
-    VAD -- "非人声 / 杂音" --> DropNoise
-    VAD -- "检测到人声" --> VoiceSeg
-    VoiceSeg --> AckCue
-    VoiceSeg --> ASR
-    ASR --> FastGate
+    RobotD(["robotd 实体驱动（/run/robotd.sock）<br/>全身舵机 · 头部 4 轴 · 鸭嘴同步 · 步态与技能执行"])
 
-    FastGate -- "明确机票词" --> StartScan
-    FastGate -- "急停卸力口令" --> RelaxFlow
-    FastGate -- "其余人声指令" --> LLMRouter
+    Mic --> ASR --> Router
+    HTTP --> Router
 
-    LLMRouter -- "stay_silent" --> Ignore
-    LLMRouter -- "scan_ticket" --> StartScan
-    LLMRouter -- "enable_robot" --> EnableFlow
-    LLMRouter -- "表情 / 技能 / 头 / 行走" --> ActionGate
-    LLMRouter -- "relax_robot" --> RelaxFlow
+    Router -- "机票词 / scan_ticket" --> Ticket
+    Router -- "自定义动作 / 连招" --> Custom
+    Router -- "表情 / 技能 / 使能 / 卸力" --> Native
+    Router -- "日常聊天" --> Chat
 
-    HTTP -- "/trigger" --> StartScan
-    HTTP -- "/robot/*" --> ActionGate
+    Ticket --> Speech
+    Custom -. "欢迎语" .-> Speech
+    Custom --> Gate
+    Native --> Gate
+    Chat --> Gate
 
-    StartScan --> Prompt
-    StartScan --> Camera
-    Camera --> Agent
-    Agent --> Lounge
-    Lounge --> TTS
-    Prompt -. "播完汇合 避免重叠" .-> TTS
-    TTS --> Speaker
+    Speech -. "嘴部开度同步" .-> RobotD
+    Gate -- "受控动作指令" --> RobotD
 
-    EnableFlow --> RobotD
-    ActionGate --> RobotD
-    RelaxFlow --> RobotD
-    EnableFlow -. "安全提示 / 就绪播报" .-> TTS
-    RelaxFlow -. "已卸力播报" .-> TTS
+    classDef entry fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
+    classDef router fill:#eef2ff,stroke:#4f46e5,color:#312e81
+    classDef lane fill:#f8fafc,stroke:#64748b,color:#0f172a
+    classDef output fill:#ecfdf5,stroke:#10b981,color:#064e3b
+    classDef hw fill:#fff7ed,stroke:#f97316,color:#7c2d12
+
+    class Mic,ASR,HTTP entry
+    class Router router
+    class Ticket,Custom,Native,Chat lane
+    class Speech,Gate output
+    class RobotD hw
 ```
 
 </details>
