@@ -24,33 +24,57 @@
 
 ```mermaid
 flowchart TD
-    Mic["HAT 麦克风<br/>aic3104 右声道 16kHz"]
-    VAD{"Silero ONNX 神经网络 VAD<br/>+ 近场底噪门限"}
-    DropNoise["丢弃非人声杂音<br/>敲键盘 / 纸张 / 碰桌"]
-    VoiceSeg(["捕获有效语音段<br/>静音 600ms 切分"])
-    AckCue["轻柔提示音 叮 95ms<br/>防回声抑制 并行播放"]
-    ASR["阿里云百炼 ASR<br/>qwen3-omni-flash 转写"]
-    Keyword{"命中关键词?<br/>机票 / 登机牌 / 航班等"}
-    Ignore["静默忽略闲聊"]
-    HTTP["局域网 HTTP 手动触发<br/>POST :8095/trigger"]
-    StartScan(["并行启动机票识别"])
+    subgraph S1["① 收音与智能路由"]
+        Mic["HAT 麦克风<br/>aic3104 右声道 16kHz"]
+        VAD{"Silero ONNX VAD<br/>+ 近场底噪门限"}
+        DropNoise["丢弃非人声杂音<br/>敲键盘 / 纸张 / 碰桌"]
+        VoiceSeg(["捕获有效语音段<br/>静音 600ms 切分"])
+        AckCue["轻柔提示音 叮 95ms<br/>防回声抑制 并行播放"]
+        ASR["阿里云百炼 ASR<br/>qwen3-omni-flash 热词转写"]
+        FastGate{"0ms 快速通道"}
+        LLMRouter{"大模型路由<br/>Function Calling<br/>deepseek-v4.1-flash"}
+        Ignore["静默忽略闲聊 / 旁白"]
+    end
 
-    Prompt["预热缓存提示音 0ms<br/>收到，正在识别机票信息"]
-    Camera["mediad 相机按需唤醒<br/>WS 8443 + 测光 + PNG 抓拍"]
-    Agent["阿里云百炼视觉 / 智能体<br/>Bailian App 或 qwen3-vl-plus"]
-    Lounge["隐私话术模板 + V17 测距查表<br/>隐藏行程与座位 + 步行米数与耗时"]
-    TTS["原生 Rust TTS 合成<br/>Edge-TTS 或 DashScope CosyVoice"]
-    Speaker["HAT 扬声器播报<br/>Symphonia MP3 解码 + aplay<br/>播报期间抑制麦克风"]
+    HTTP["局域网 HTTP :8095<br/>/trigger /robot/enable<br/>/robot/action /robot/relax"]
+
+    subgraph S2["③ 机票识别与语音播报通道"]
+        StartScan(["并行启动机票识别"])
+        Prompt["预热缓存提示音 0ms<br/>收到，正在识别机票信息"]
+        Camera["mediad 相机按需唤醒<br/>WS 8443 + 测光 + PNG 抓拍"]
+        Agent["视觉识别模型<br/>deepseek-v4.1-flash / qwen3-vl-plus"]
+        Lounge["隐私话术模板 + V17 测距查表<br/>隐藏起降地与座位 + 步行米数耗时"]
+        TTS["原生 Rust TTS 合成<br/>Edge-TTS 或 DashScope CosyVoice"]
+        Speaker["HAT 扬声器播报<br/>Symphonia MP3 解码 + aplay<br/>播报期间抑制麦克风"]
+    end
+
+    subgraph S3["② 实体小鸭动作与使能通道（脱离手柄）"]
+        EnableFlow["语音两步使能（口令双保险）<br/>安全播报 -> robot.init 回 HOME<br/>-> robot.enable 开启策略"]
+        ActionGate["ActionGate 安全闸门<br/>HOME / 力矩 / 策略 + padd 租约<br/>有声表情自动抑制麦克风"]
+        RelaxFlow["急停卸力 robot.relax<br/>不排队立即断力矩"]
+        RobotD["robotd 原生执行<br/>13 官方表情 / 7 身体技能<br/>4 轴头部姿态 / 短距行走"]
+    end
 
     Mic --> VAD
     VAD -- "非人声 / 杂音" --> DropNoise
     VAD -- "检测到人声" --> VoiceSeg
     VoiceSeg --> AckCue
     VoiceSeg --> ASR
-    ASR --> Keyword
-    Keyword -- "未命中" --> Ignore
-    Keyword -- "命中关键词" --> StartScan
-    HTTP --> StartScan
+    ASR --> FastGate
+
+    FastGate -- "明确机票词" --> StartScan
+    FastGate -- "急停卸力口令" --> RelaxFlow
+    FastGate -- "其余人声指令" --> LLMRouter
+
+    LLMRouter -- "stay_silent" --> Ignore
+    LLMRouter -- "scan_ticket" --> StartScan
+    LLMRouter -- "enable_robot" --> EnableFlow
+    LLMRouter -- "表情 / 技能 / 头 / 行走" --> ActionGate
+    LLMRouter -- "relax_robot" --> RelaxFlow
+
+    HTTP -- "/trigger" --> StartScan
+    HTTP -- "/robot/*" --> ActionGate
+
     StartScan --> Prompt
     StartScan --> Camera
     Camera --> Agent
@@ -58,6 +82,12 @@ flowchart TD
     Lounge --> TTS
     Prompt -. "播完汇合 避免重叠" .-> TTS
     TTS --> Speaker
+
+    EnableFlow --> RobotD
+    ActionGate --> RobotD
+    RelaxFlow --> RobotD
+    EnableFlow -. "安全提示 / 就绪播报" .-> TTS
+    RelaxFlow -. "已卸力播报" .-> TTS
 ```
 
 </details>
