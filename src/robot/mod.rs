@@ -1,6 +1,7 @@
 //! Native `robotd` Unix-socket IPC client, `padd` input-lease manager, and safety-gated `ActionGate`.
 //! Mirrors Microduck Console Studio V315's `ai_action_gate.py` & `ai_input_lease.py` directly on-device.
 
+pub mod choreography;
 pub mod router;
 
 use std::collections::BTreeMap;
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use crate::config::RobotConfig;
 
+pub use choreography::{CUSTOM_ACTIONS, CustomActionSpec, find_custom_action, sample_custom_action};
 pub use router::{ActionRouter, BailianActionRouter, RouteDecision};
 
 const HEAD_KEYS: &[&str] = &["neck_pitch", "head_pitch", "head_yaw", "head_roll"];
@@ -62,6 +64,7 @@ pub const MAX_SEQUENCE_STEPS: usize = 8;
 const ALLOWED_SEQUENCE_TOOLS: &[&str] = &[
     "express_emotion",
     "perform_skill",
+    "perform_custom_action",
     "sit_down",
     "stand_up",
     "walk_short",
@@ -393,6 +396,180 @@ impl Drop for PaddInputLease {
     }
 }
 
+/// Bounded `/run/padd/ai-mouth/<token>.lease` guard so `padd` yields beak control during TTS playback.
+pub struct PaddMouthLease {
+    dir: PathBuf,
+    token: String,
+    closed: Arc<AtomicBool>,
+    renew_task: Option<JoinHandle<()>>,
+}
+
+impl PaddMouthLease {
+    pub async fn acquire(dir: PathBuf, settings_path: PathBuf) -> Result<Self, RobotError> {
+        if !dir.exists() {
+            fs::create_dir_all(&dir)
+                .map_err(|e| RobotError::Denied(format!("无法创建嘴巴租约目录: {e}")))?;
+        }
+        let token = Uuid::new_v4().simple().to_string();
+        let lease_path = dir.join(format!("{token}.lease"));
+        let ack_path = dir.join(format!("{token}.ack"));
+
+        let requires_ack = padd_is_running(&settings_path);
+        let expiry = monotonic_ms() + PADD_LEASE_TTL_MS;
+        write_atomic_u64(&lease_path, expiry).map_err(RobotError::Denied)?;
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let r_dir = dir.clone();
+        let r_token = token.clone();
+        let r_closed = closed.clone();
+        let renew_task = tokio::spawn(async move {
+            let l_path = r_dir.join(format!("{r_token}.lease"));
+            let mut interval = tokio::time::interval(Duration::from_millis(200));
+            interval.tick().await;
+            while !r_closed.load(Ordering::Relaxed) {
+                interval.tick().await;
+                if r_closed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let next_exp = monotonic_ms() + PADD_LEASE_TTL_MS;
+                let _ = write_atomic_u64(&l_path, next_exp);
+            }
+        });
+
+        let mut lease = Self {
+            dir,
+            token,
+            closed,
+            renew_task: Some(renew_task),
+        };
+
+        if !requires_ack {
+            return Ok(lease);
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < deadline {
+            if let Some(exp) = read_u64_file(&lease_path)
+                && let Some(ack) = read_u64_file(&ack_path)
+                && ack == exp
+                && exp > monotonic_ms()
+            {
+                return Ok(lease);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        lease.release().await;
+        Err(RobotError::Denied("手柄服务未确认让出嘴巴控制".into()))
+    }
+
+    pub async fn release(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.renew_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(300), handle).await;
+        }
+        for suffix in ["lease", "ack"] {
+            let _ = fs::remove_file(self.dir.join(format!("{}.{suffix}", self.token)));
+        }
+    }
+}
+
+impl Drop for PaddMouthLease {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.renew_task.take() {
+            handle.abort();
+        }
+        for suffix in ["lease", "ack"] {
+            let _ = fs::remove_file(self.dir.join(format!("{}.{suffix}", self.token)));
+        }
+    }
+}
+
+/// Compute normalized `0.0..=1.0` beak opening frames from S16_LE PCM16 audio
+/// using Microduck's adaptive-peak RMS envelope (mirrors `ai_doubao.MouthEnvelope`).
+pub fn compute_mouth_envelope(
+    pcm16: &[u8],
+    sample_rate: u32,
+    channels: u16,
+    frame_ms: u32,
+    scale: f64,
+) -> Vec<f64> {
+    if pcm16.len() < 2 || sample_rate == 0 || channels == 0 || frame_ms == 0 {
+        return Vec::new();
+    }
+    let ch = channels as usize;
+    let samples_per_frame =
+        (((sample_rate as u64 * frame_ms as u64) / 1000).max(1) as usize) * ch;
+    let bytes_per_frame = samples_per_frame * 2;
+    let amp_scale = scale.clamp(0.15, 1.0);
+
+    const PARTIAL_CLOSE: f64 = 0.16;
+    const SILENCE_RMS: f64 = 0.002;
+    const FULL_CLOSE_RMS: f64 = 0.0008;
+
+    let mut peak = 0.004_f64;
+    let mut smoothed = 0.0_f64;
+    let mut frames = Vec::with_capacity(pcm16.len() / bytes_per_frame + 1);
+
+    for chunk in pcm16.chunks(bytes_per_frame) {
+        let count = chunk.len() / 2;
+        if count == 0 {
+            continue;
+        }
+        let mut energy = 0.0_f64;
+        for pair in chunk.chunks_exact(2) {
+            let s = i16::from_le_bytes([pair[0], pair[1]]) as f64;
+            energy += s * s;
+        }
+        let rms = (energy / count as f64).sqrt() / 32768.0;
+        peak *= 0.94;
+        if rms > peak {
+            peak = rms;
+        }
+        if peak < 0.004 {
+            peak = 0.004;
+        }
+        let target = if rms < FULL_CLOSE_RMS {
+            0.0
+        } else if rms < SILENCE_RMS {
+            PARTIAL_CLOSE * amp_scale
+        } else {
+            let voiced = ((rms / peak - 0.1) / 0.9).clamp(0.0, 1.0);
+            (PARTIAL_CLOSE + (1.0 - PARTIAL_CLOSE) * voiced.sqrt()) * amp_scale
+        };
+        // Fast open, gentle close for natural beak motion
+        let alpha = if target > smoothed { 0.72 } else { 0.45 };
+        smoothed = smoothed + alpha * (target - smoothed);
+        frames.push(smoothed.clamp(0.0, 1.0));
+    }
+    frames
+}
+
+/// Handle returned by [`RobotActionGate::start_speech_mouth_sync`] to cleanly stop lip-sync & close beak.
+pub struct SpeechMouthSyncHandle {
+    cancel: Arc<AtomicBool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl SpeechMouthSyncHandle {
+    pub async fn finish(mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(600), task).await;
+        }
+    }
+}
+
+impl Drop for SpeechMouthSyncHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillEntry {
     pub name: String,
@@ -632,6 +809,27 @@ impl RobotCatalog {
                 vec!["skill"],
             ));
         }
+
+        let custom_names: Vec<&str> = CUSTOM_ACTIONS.iter().map(|c| c.name).collect();
+        let custom_desc = CUSTOM_ACTIONS
+            .iter()
+            .map(|c| format!("{}={}（{}）", c.name, c.label, c.meaning))
+            .collect::<Vec<_>>()
+            .join("；");
+        tools.push(make_tool(
+            "perform_custom_action",
+            &format!(
+                "执行基于连续头部/身体/嘴巴轴平滑编排的自定义特色动作。可选值：{custom_desc}"
+            ),
+            json!({
+                "action": {
+                    "type": "string",
+                    "enum": custom_names,
+                    "description": "自定义动作标识"
+                }
+            }),
+            vec!["action"],
+        ));
 
         if !self.expressions.is_empty() {
             let names: Vec<&str> = self.expressions.iter().map(|e| e.name.as_str()).collect();
@@ -890,6 +1088,11 @@ fn step_requires_standing(tool: &str, args: &Value) -> bool {
             .get("skill")
             .and_then(|v| v.as_str())
             .is_some_and(|s| s != "sit_toggle"),
+        "perform_custom_action" => args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .and_then(find_custom_action)
+            .is_some_and(|spec| spec.requires_standing),
         _ => false,
     }
 }
@@ -1463,6 +1666,173 @@ impl RobotActionGate {
         Ok(())
     }
 
+    async fn run_custom_action(
+        &self,
+        name: &str,
+        sitting: Option<bool>,
+        lease: &Option<PaddInputLease>,
+    ) -> Result<ActionExecutionRecord, RobotError> {
+        let spec = find_custom_action(name)
+            .ok_or_else(|| RobotError::Denied(format!("未知的自定义编排动作：{name}")))?;
+
+        let has_skill = |skill: &str| self.catalog().skills.iter().any(|s| s.name == skill);
+
+        // Auto-stand if this choreography needs the lower body and the duck is currently seated.
+        if spec.requires_standing && sitting == Some(true) && has_skill("sit_toggle") {
+            info!(
+                "自定义动作 {} 需要站立姿态，先自动执行 stand_up 起身",
+                spec.label
+            );
+            let _ = self
+                .send_checked(
+                    "robot.head",
+                    json!({ "neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": 0.0 }),
+                )
+                .await;
+            self.run_model_skill("sit_toggle", Some("rise"), lease)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        // Optional full-body ONNX lead skill (e.g. `ground_pick` for whole-body bow).
+        if let Some(lead) = spec.lead_skill
+            && has_skill(lead)
+        {
+            info!(
+                "自定义动作 {} ({}) 先执行全身引导技能: {}",
+                spec.name, spec.label, lead
+            );
+            self.run_model_skill(lead, None, lease).await?;
+            if self.sequence_cancel.load(Ordering::SeqCst) {
+                return Err(RobotError::Denied(format!(
+                    "自定义动作 {} 已被中断",
+                    spec.label
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        let ranges = self.catalog().head_ranges(self.head_rad());
+        let clamp_axis = |axis: &str, val: f64, fallback_lo: f64, fallback_hi: f64| {
+            let (lo, hi) = ranges
+                .get(axis)
+                .copied()
+                .unwrap_or((fallback_lo, fallback_hi));
+            val.clamp(lo, hi)
+        };
+
+        let tick_ms = 50u64;
+        let started = Instant::now();
+        let total = Duration::from_secs_f64(spec.duration_s);
+        let mut run_err: Option<RobotError> = None;
+
+        info!(
+            "开始执行自定义编排动作: {} ({}, {:.2}s, move={}, pose={})",
+            spec.name, spec.label, spec.duration_s, spec.uses_move, spec.uses_pose
+        );
+
+        loop {
+            if self.sequence_cancel.load(Ordering::SeqCst) {
+                run_err = Some(RobotError::Denied(format!(
+                    "自定义动作 {} 已被中断",
+                    spec.label
+                )));
+                break;
+            }
+            if let Some(l) = lease
+                && let Err(e) = l.ensure_current()
+            {
+                run_err = Some(e);
+                break;
+            }
+
+            let elapsed = started.elapsed();
+            let t = elapsed.as_secs_f64().min(spec.duration_s);
+            let Some(f) = sample_custom_action(spec.name, t) else {
+                break;
+            };
+
+            let head_params = json!({
+                "neck_pitch": clamp_axis("neck_pitch", f.neck_pitch, -1.5, 1.0),
+                "head_pitch": clamp_axis("head_pitch", f.head_pitch, -1.5, 1.5),
+                "head_yaw": clamp_axis("head_yaw", f.head_yaw, -2.5, 2.5),
+                "head_roll": clamp_axis("head_roll", f.head_roll, -0.43, 0.43),
+            });
+            if let Err(e) = self.send_checked("robot.head", head_params).await {
+                run_err = Some(e);
+                break;
+            }
+            if spec.uses_pose {
+                let pose_params = json!({
+                    "z": f.pose_z.clamp(-0.025, 0.01),
+                    "pitch": f.pose_pitch.clamp(-0.25, 0.25),
+                    "roll": f.pose_roll.clamp(-0.25, 0.25),
+                    "active": true,
+                });
+                if let Err(e) = self.send_checked("robot.pose", pose_params).await {
+                    run_err = Some(e);
+                    break;
+                }
+            }
+            if spec.uses_move {
+                let move_params = json!({
+                    "vx": f.move_vx.clamp(-0.3, 0.3),
+                    "vy": f.move_vy.clamp(-0.2, 0.2),
+                    "vyaw": f.move_vyaw.clamp(-1.5, 1.5),
+                });
+                if let Err(e) = self.send_checked("robot.move", move_params).await {
+                    run_err = Some(e);
+                    break;
+                }
+            }
+            let _ = self
+                .rpc
+                .call("robot.mouth", json!({ "open": f.mouth_open.clamp(0.0, 1.0) }))
+                .await;
+
+            if elapsed >= total {
+                break;
+            }
+            let rem = total.saturating_sub(elapsed);
+            tokio::time::sleep(rem.min(Duration::from_millis(tick_ms))).await;
+        }
+
+        // Always unconditionally stop walking, release body pose, center head, and close mouth.
+        if spec.uses_move {
+            let _ = self
+                .rpc
+                .call("robot.move", json!({ "vx": 0.0, "vy": 0.0, "vyaw": 0.0 }))
+                .await;
+        }
+        if spec.uses_pose {
+            let _ = self
+                .rpc
+                .call("robot.pose", json!({ "active": false }))
+                .await;
+        }
+        let _ = self
+            .rpc
+            .call(
+                "robot.head",
+                json!({ "neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": 0.0 }),
+            )
+            .await;
+        let _ = self.rpc.call("robot.mouth", json!({ "open": 0.0 })).await;
+
+        if let Some(e) = run_err {
+            return Err(e);
+        }
+
+        Ok(ActionExecutionRecord {
+            tool: "perform_custom_action".into(),
+            arguments: json!({ "action": spec.name }),
+            accepted: true,
+            status: "completed".into(),
+            message: format!("已完成自定义动作：{}", spec.label),
+            audible: false,
+        })
+    }
+
     async fn execute_single_unlocked(
         &self,
         tool: &str,
@@ -1529,6 +1899,13 @@ impl RobotActionGate {
                     } else {
                         self.run_model_skill(skill, None, &lease).await
                     }
+                }
+                "perform_custom_action" => {
+                    let action = args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| RobotError::Denied("缺少 action 参数".into()))?;
+                    self.run_custom_action(action, state.sitting, &lease).await
                 }
                 "sit_down" | "stand_up" => {
                     let target_sit = tool == "sit_down";
@@ -2109,6 +2486,96 @@ impl RobotActionGate {
             audible: false,
         })
     }
+
+    /// Spawn a lightweight background lip-sync driver aligned with actual PCM16 audio playback.
+    /// Silently returns `None` when disabled or when the duck is not enabled/ready, and NEVER
+    /// takes the whole-body action lock or interrupts audio playback on error.
+    pub async fn start_speech_mouth_sync(
+        self: &Arc<Self>,
+        pcm16: &[u8],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Option<SpeechMouthSyncHandle> {
+        if !self.config.speech_mouth_enabled || pcm16.len() < 2 {
+            return None;
+        }
+        let state = self.readiness().await;
+        if !state.connected || !state.motion_ready {
+            debug!("跳过播报对口型：机器人当前未使能");
+            return None;
+        }
+
+        const FRAME_MS: u32 = 40;
+        let frames = compute_mouth_envelope(
+            pcm16,
+            sample_rate,
+            channels,
+            FRAME_MS,
+            self.config.speech_mouth_scale,
+        );
+        if frames.is_empty() {
+            return None;
+        }
+
+        let mut lease = if self.config.padd_lease_enabled {
+            match PaddMouthLease::acquire(
+                PathBuf::from(&self.config.padd_mouth_dir),
+                PathBuf::from(&self.config.padd_settings_path),
+            )
+            .await
+            {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    debug!("未获取到 padd 嘴巴租约，本次播报跳过对口型: {e}");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let rpc = self.rpc.clone();
+        let task = tokio::spawn(async move {
+            let started = Instant::now();
+            // Slight lead compensation for ALSA period buffering (~40ms)
+            let lead = Duration::from_millis(40);
+            let mut last_sent = -1.0_f64;
+
+            for (idx, open) in frames.iter().copied().enumerate() {
+                if cancel_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let target_t = lead + Duration::from_millis(idx as u64 * FRAME_MS as u64);
+                let elapsed = started.elapsed();
+                if target_t > elapsed {
+                    tokio::time::sleep(target_t - elapsed).await;
+                }
+                if cancel_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                if (open - last_sent).abs() >= 0.03 || (open == 0.0 && last_sent != 0.0) {
+                    let rounded = (open * 1000.0).round() / 1000.0;
+                    if rpc.call("robot.mouth", json!({ "open": rounded })).await.is_err() {
+                        break;
+                    }
+                    last_sent = open;
+                }
+            }
+
+            // Always cleanly close the beak when playback ends or cancels
+            let _ = rpc.call("robot.mouth", json!({ "open": 0.0 })).await;
+            if let Some(l) = lease.as_mut() {
+                l.release().await;
+            }
+        });
+
+        Some(SpeechMouthSyncHandle {
+            cancel,
+            task: Some(task),
+        })
+    }
 }
 
 /// Hard anti-hallucination guard for voice-triggered `enable_robot`.
@@ -2206,6 +2673,7 @@ mod tests {
     struct FakeRobotRpc {
         ready: bool,
         sitting: bool,
+        active_skill: StdMutex<Option<String>>,
         calls: StdMutex<Vec<(String, Value)>>,
     }
 
@@ -2214,6 +2682,7 @@ mod tests {
             Self {
                 ready,
                 sitting,
+                active_skill: StdMutex::new(None),
                 calls: StdMutex::new(Vec::new()),
             }
         }
@@ -2248,19 +2717,25 @@ mod tests {
                         }
                     }
                 })),
-                "robot.busStatus" => Ok(json!({
-                    "fresh_sample": true,
-                    "mode": "motion",
-                    "phase": "control",
-                    "homed": self.ready,
-                    "policy_enabled": self.ready,
-                    "torque_off_pending": false,
-                    "active_model": "walk",
-                    "native": {
-                        "torque_state_confirmed": self.ready,
-                        "imu_ready": true
-                    }
-                })),
+                "robot.busStatus" => {
+                    let active = {
+                        let mut slot = self.active_skill.lock().unwrap();
+                        slot.take().unwrap_or_else(|| "joint_uniform".to_owned())
+                    };
+                    Ok(json!({
+                        "fresh_sample": true,
+                        "mode": "motion",
+                        "phase": "control",
+                        "homed": self.ready,
+                        "policy_enabled": self.ready,
+                        "torque_off_pending": false,
+                        "active_model": active,
+                        "native": {
+                            "torque_state_confirmed": self.ready,
+                            "imu_ready": true
+                        }
+                    }))
+                }
                 "robot.policies" => Ok(json!({ "sitting": self.sitting })),
                 "robot.health" => Ok(json!({ "battery": {"percent": 80.0}, "cpu_temp_c": 52.0 })),
                 "robot.do" => {
@@ -2270,6 +2745,9 @@ mod tests {
                     } else if skill.starts_with("emotion_") {
                         Ok(json!({ "accepted": true, "request_id": 7 }))
                     } else {
+                        if matches!(skill, "ground_pick" | "roulade" | "kick_left") {
+                            *self.active_skill.lock().unwrap() = Some(skill.to_owned());
+                        }
                         Ok(json!({ "accepted": true }))
                     }
                 }
@@ -2653,5 +3131,171 @@ mod tests {
                 .iter()
                 .any(|(m, p)| m == "robot.do" && p["skill"] == "emotion_silent_yes")
         );
+    }
+
+    #[tokio::test]
+    async fn test_speech_mouth_envelope_and_sync_lifecycle() {
+        // 1) Pure envelope test: 80ms silence + 160ms loud tone + 80ms silence @ 16kHz mono
+        let mut pcm = vec![0u8; 1280 * 2]; // 80ms silence
+        for i in 0..2560 {
+            let s = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / 16000.0).sin() * 14000.0)
+                as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        pcm.resize(pcm.len() + 1280 * 2, 0u8); // 80ms silence
+
+        let env = compute_mouth_envelope(&pcm, 16000, 1, 40, 1.0);
+        assert_eq!(env.len(), 8);
+        assert_eq!(env[0], 0.0);
+        assert!(env[3] > 0.5, "expected voiced frame > 0.5, got {}", env[3]);
+        assert!(env[7] < env[3], "expected trailing decay");
+
+        let half_env = compute_mouth_envelope(&pcm, 16000, 1, 40, 0.5);
+        assert!(half_env.iter().all(|&v| v <= 0.501));
+
+        // 2) Unhomed -> skips cleanly without calling robot.mouth
+        let rpc_unhomed = Arc::new(FakeRobotRpc::new(false, false));
+        let gate_unhomed = Arc::new(RobotActionGate::with_rpc(
+            RobotConfig {
+                padd_lease_enabled: false,
+                speech_mouth_enabled: true,
+                ..Default::default()
+            },
+            rpc_unhomed.clone(),
+        ));
+        assert!(
+            gate_unhomed
+                .start_speech_mouth_sync(&pcm, 16000, 1)
+                .await
+                .is_none()
+        );
+        assert!(
+            !rpc_unhomed
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "robot.mouth")
+        );
+
+        // 3) Enabled -> drives non-zero mouth openings and always closes to 0.0 on finish()
+        let rpc_ready = Arc::new(FakeRobotRpc::new(true, false));
+        let gate_ready = Arc::new(RobotActionGate::with_rpc(
+            RobotConfig {
+                padd_lease_enabled: false,
+                speech_mouth_enabled: true,
+                ..Default::default()
+            },
+            rpc_ready.clone(),
+        ));
+        let handle = gate_ready
+            .start_speech_mouth_sync(&pcm, 16000, 1)
+            .await
+            .expect("expected lip-sync handle when motion_ready");
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        handle.finish().await;
+
+        let mouth_calls: Vec<f64> = rpc_ready
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "robot.mouth")
+            .filter_map(|(_, p)| p["open"].as_f64())
+            .collect();
+        assert!(
+            mouth_calls.iter().any(|&v| v > 0.3),
+            "expected non-zero mouth opening, got {mouth_calls:?}"
+        );
+        assert_eq!(
+            mouth_calls.last().copied(),
+            Some(0.0),
+            "mouth must always close to 0.0 at end of speech"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_perform_custom_action_executes_and_resets_neutral() {
+        let rpc = Arc::new(FakeRobotRpc::new(true, false));
+        let gate = RobotActionGate::with_rpc(
+            RobotConfig {
+                padd_lease_enabled: false,
+                ..Default::default()
+            },
+            rpc.clone(),
+        );
+        let cat = gate.refresh_catalog().await.unwrap();
+        let tools = cat.to_openai_tools(2.5, true, true, true);
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["function"]["name"] == "perform_custom_action")
+        );
+
+        // Unknown action rejected
+        assert!(
+            gate.execute_tool("perform_custom_action", &json!({"action": "backflip"}))
+                .await
+                .is_err()
+        );
+
+        // Execute bow_welcome: verify ground_pick lead skill + forward bow (neck_pitch < 0, head_pitch > 0) + neutral reset
+        let rec = gate
+            .execute_tool("perform_custom_action", &json!({"action": "bow_welcome"}))
+            .await
+            .unwrap();
+        assert!(rec.accepted);
+        assert_eq!(rec.status, "completed");
+        assert!(rec.message.contains("鞠躬欢迎"));
+
+        {
+            let calls = rpc.calls.lock().unwrap();
+            assert!(
+                calls
+                    .iter()
+                    .any(|(m, p)| m == "robot.do" && p["skill"] == "ground_pick"),
+                "bow_welcome should invoke whole-body ground_pick lead skill"
+            );
+            assert!(
+                calls.iter().any(|(m, p)| {
+                    m == "robot.head"
+                        && p["neck_pitch"].as_f64().unwrap_or(0.0) < -0.5
+                        && p["head_pitch"].as_f64().unwrap_or(0.0) > 0.5
+                }),
+                "bow_welcome should bend neck forward (< 0) and beak down (> 0)"
+            );
+            let last_pose = calls.iter().rev().find(|(m, _)| m == "robot.pose").unwrap();
+            assert_eq!(last_pose.1["active"], false);
+            let last_head = calls.iter().rev().find(|(m, _)| m == "robot.head").unwrap();
+            assert_eq!(last_head.1["head_pitch"], 0.0);
+            let last_mouth = calls.iter().rev().find(|(m, _)| m == "robot.mouth").unwrap();
+            assert_eq!(last_mouth.1["open"], 0.0);
+        }
+
+        // Execute dance_wiggle: verify lower-body robot.move hip-twist & side-step + unconditional zero stop
+        let dance_rec = gate
+            .execute_tool("perform_custom_action", &json!({"action": "dance_wiggle"}))
+            .await
+            .unwrap();
+        assert!(dance_rec.accepted);
+        assert!(dance_rec.message.contains("跳舞扭屁股"));
+        {
+            let calls = rpc.calls.lock().unwrap();
+            let has_left = calls.iter().any(|(m, p)| {
+                m == "robot.move"
+                    && p["vyaw"].as_f64().unwrap_or(0.0) > 0.8
+                    && p["vy"].as_f64().unwrap_or(0.0) > 0.05
+            });
+            let has_right = calls.iter().any(|(m, p)| {
+                m == "robot.move"
+                    && p["vyaw"].as_f64().unwrap_or(0.0) < -0.8
+                    && p["vy"].as_f64().unwrap_or(0.0) < -0.05
+            });
+            assert!(has_left && has_right, "dance_wiggle should drive left & right lower-body move");
+            let last_move = calls.iter().rev().find(|(m, _)| m == "robot.move").unwrap();
+            assert_eq!(last_move.1["vx"], 0.0);
+            assert_eq!(last_move.1["vy"], 0.0);
+            assert_eq!(last_move.1["vyaw"], 0.0);
+        }
     }
 }

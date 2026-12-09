@@ -20,14 +20,16 @@ use crate::agent::{
 };
 use crate::asr::{ASREngine, build_asr_engine, match_keywords};
 use crate::config::AppConfig;
+use crate::hardware::speaker::{decode_mp3_symphonia, unpack_wav_pcm16};
 use crate::hardware::{
     CameraFrame, CameraProvider, CameraStream, MicrophoneProvider, MicrophoneStream,
     SpeakerBackend, SpeakerPlayer, SpeechSegment, build_soft_ack_tone_pcm16,
 };
 use crate::lounge::{LoungeDistanceCatalog, extract_gate_from_text};
 use crate::robot::{
-    ActionExecutionRecord, ActionRouter, BailianActionRouter, RobotActionGate, RobotError,
-    RouteDecision, SequenceStep, match_instant_relax_phrase, match_voice_enable_phrase,
+    ActionExecutionRecord, ActionRouter, BailianActionRouter, CUSTOM_ACTIONS, RobotActionGate,
+    RobotError, RouteDecision, SequenceStep, find_custom_action, match_instant_relax_phrase,
+    match_voice_enable_phrase,
 };
 use crate::tts::{AudioFormat, TTSAudio, TTSEngine, build_tts_engine};
 
@@ -482,6 +484,7 @@ impl TicketAssistantPipeline {
             "head_rad": gate.head_rad(),
             "readiness": readiness,
             "catalog": catalog,
+            "custom_actions": CUSTOM_ACTIONS,
             "last_action": last_action,
             "last_action_at": if last_action_at > 0.0 {
                 Some((last_action_at * 1000.0).round() / 1000.0)
@@ -531,6 +534,17 @@ impl TicketAssistantPipeline {
             let r = gate.execute_tool(tool, args).await;
             if audible {
                 self.microphone.end_suppress(None);
+            }
+            if r.is_ok()
+                && tool == "perform_custom_action"
+                && let Some(speech) = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .and_then(find_custom_action)
+                    .and_then(|s| s.epilogue_speech)
+                && let Err(se) = self.speak_text(speech).await
+            {
+                debug!("自定义动作结束播报失败: {se}");
             }
             (r, audible)
         };
@@ -832,6 +846,79 @@ impl TicketAssistantPipeline {
         res
     }
 
+    async fn play_tts_with_lip_sync(&self, audio: &TTSAudio) -> Result<(), String> {
+        let want_lip_sync =
+            self.robot_gate.is_some() && self.config.robot.speech_mouth_enabled;
+        if !want_lip_sync {
+            return self
+                .speaker
+                .play_audio(
+                    &audio.data,
+                    audio.format,
+                    Some(audio.sample_rate),
+                    Some(audio.channels),
+                )
+                .await
+                .map_err(|e| e.to_string());
+        }
+
+        // Decode MP3 once so Symphonia isn't invoked twice and lip-sync aligns with ALSA start.
+        let (play_bytes, play_fmt, play_rate, play_ch, pcm_for_mouth) = match audio.format {
+            AudioFormat::Mp3 => {
+                let mp3_owned = audio.data.clone();
+                match tokio::task::spawn_blocking(move || decode_mp3_symphonia(&mp3_owned)).await {
+                    Ok(Ok((pcm, rate, ch))) => {
+                        let mouth_pcm = pcm.clone();
+                        (pcm, AudioFormat::Pcm, rate, ch, Some((mouth_pcm, rate, ch)))
+                    }
+                    _ => (
+                        audio.data.clone(),
+                        AudioFormat::Mp3,
+                        audio.sample_rate,
+                        audio.channels,
+                        None,
+                    ),
+                }
+            }
+            AudioFormat::Wav => {
+                let mouth = unpack_wav_pcm16(&audio.data).ok();
+                (
+                    audio.data.clone(),
+                    AudioFormat::Wav,
+                    audio.sample_rate,
+                    audio.channels,
+                    mouth,
+                )
+            }
+            AudioFormat::Pcm => (
+                audio.data.clone(),
+                AudioFormat::Pcm,
+                audio.sample_rate,
+                audio.channels,
+                Some((audio.data.clone(), audio.sample_rate, audio.channels)),
+            ),
+        };
+
+        let mouth_handle = if let (Some(gate), Some((pcm, rate, ch))) =
+            (&self.robot_gate, &pcm_for_mouth)
+        {
+            gate.start_speech_mouth_sync(pcm, *rate, *ch).await
+        } else {
+            None
+        };
+
+        let res = self
+            .speaker
+            .play_audio(&play_bytes, play_fmt, Some(play_rate), Some(play_ch))
+            .await
+            .map_err(|e| e.to_string());
+
+        if let Some(handle) = mouth_handle {
+            handle.finish().await;
+        }
+        res
+    }
+
     pub async fn speak_text(&self, text: &str) -> Result<(), PipelineError> {
         let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if cleaned.is_empty() {
@@ -846,15 +933,9 @@ impl TicketAssistantPipeline {
                 .synthesize(&cleaned)
                 .await
                 .map_err(|e| PipelineError::Failed(e.to_string()))?;
-            self.speaker
-                .play_audio(
-                    &audio.data,
-                    audio.format,
-                    Some(audio.sample_rate),
-                    Some(audio.channels),
-                )
+            self.play_tts_with_lip_sync(&audio)
                 .await
-                .map_err(|e| PipelineError::Failed(e.to_string()))
+                .map_err(PipelineError::Failed)
         }
         .await;
         self.microphone.end_suppress(None);
@@ -894,16 +975,7 @@ impl TicketAssistantPipeline {
             return Ok(());
         };
         self.microphone.begin_suppress();
-        let res = self
-            .speaker
-            .play_audio(
-                &audio.data,
-                audio.format,
-                Some(audio.sample_rate),
-                Some(audio.channels),
-            )
-            .await
-            .map_err(|e| e.to_string());
+        let res = self.play_tts_with_lip_sync(&audio).await;
         self.microphone.end_suppress(None);
         res
     }

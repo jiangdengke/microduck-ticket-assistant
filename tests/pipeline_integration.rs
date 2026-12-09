@@ -1280,3 +1280,70 @@ async fn test_chat_react_quiet_when_unhomed_throttled_and_min_chars() {
 
     pipeline.stop().await;
 }
+
+#[tokio::test]
+async fn test_ticket_speech_drives_lip_sync_and_closes_mouth() {
+    let mut cfg = AppConfig {
+        announce_before_scan: false,
+        voice_ack_cue_enabled: false,
+        trigger_cooldown_s: 0.0,
+        ..Default::default()
+    };
+    cfg.tts.provider = "mock".into();
+    cfg.robot.enabled = true;
+    cfg.robot.padd_lease_enabled = false;
+    cfg.robot.speech_mouth_enabled = true;
+
+    let mic = Arc::new(FakeMic::new());
+    let cam = Arc::new(FakeCamera::new());
+    let mut spk_inner = FakeSpeaker::new();
+    // Simulate real playback time (~220ms) so lip-sync frames stream out during playback
+    spk_inner.delay = Duration::from_millis(220);
+    let spk = Arc::new(spk_inner);
+    let rec = Arc::new(CustomRecognizer {
+        gate: "H22".into(),
+        flight: "AC2505".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let tts = build_tts_engine(cfg.tts.clone()).unwrap();
+    let rpc = Arc::new(MockRobotRpc::new(true));
+    let gate = Arc::new(RobotActionGate::with_rpc(cfg.robot.clone(), rpc.clone()));
+
+    let pipeline = TicketAssistantPipeline::with_robot_components(
+        cfg,
+        mic,
+        cam,
+        spk,
+        rec,
+        None,
+        tts,
+        Some(gate),
+        None,
+    );
+    pipeline.start(false).await.unwrap();
+
+    pipeline
+        .trigger_ticket_scan("test_lip_sync", None, None, false, Some(false))
+        .await
+        .unwrap();
+
+    let mouth_vals: Vec<f64> = rpc
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "robot.mouth")
+        .filter_map(|(_, p)| p["open"].as_f64())
+        .collect();
+    assert!(
+        mouth_vals.iter().any(|&v| v > 0.2),
+        "expected lip-sync mouth movement during ticket speech, got {mouth_vals:?}"
+    );
+    assert_eq!(
+        mouth_vals.last().copied(),
+        Some(0.0),
+        "beak must close cleanly after ticket announcement"
+    );
+
+    pipeline.stop().await;
+}

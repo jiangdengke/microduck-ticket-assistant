@@ -136,7 +136,8 @@ microduck-ticket-assistant/
 │   ├── lounge.rs                     # V17 休息室测距查表与步行时间估算（内嵌 JSON + 外部 JSON / XLSX）
 │   ├── pipeline.rs                   # tokio 核心编排（VAD -> 叮/ASR -> 机票识别 / 大模型动作路由 -> TTS）
 │   ├── robot/
-│   │   ├── mod.rs                    # robotd Unix Socket RPC + padd 输入租约 + ActionGate 安全闸门
+│   │   ├── mod.rs                    # robotd Unix Socket RPC + padd 输入/嘴巴租约 + ActionGate + 连招编排 + 对口型
+│   │   ├── choreography.rs           # 自定义平滑关键帧编排动作（鞠躬欢迎 / 左右张望 / 害羞 / 跳舞扭屁股）
 │   │   └── router.rs                 # OpenAI 兼容 Function Calling 语音动作路由器（qwen-flash / deepseek 等）
 │   ├── server.rs                     # axum 局域网 HTTP 控制与调试接口 (:8095)
 │   ├── hardware/
@@ -265,7 +266,8 @@ ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 | `tts.provider` | `"edge"` | `"edge"`（免密原生客户端）或 `"aliyun"`（DashScope CosyVoice 原生 WS 客户端） |
 | `robot.enabled` | `true` | 是否启用本机 `robotd` 动作联动与语音大模型动作路由 |
 | `robot.router_model` | `"qwen-flash"` | 动作路由大模型（支持 `ROBOT_ROUTER_ENDPOINT` + `ROBOT_ROUTER_API_KEY` 对接独立 OpenAI 兼容网关，如 `cn:deepseek-v4.1-flash`） |
-| `robot.padd_lease_enabled` | `true` | 是否遵守 `/run/padd/ai-input` 实体手柄输入租约（实体手柄操作可随时抢断 AI 动作） |
+| `robot.padd_lease_enabled` | `true` | 是否遵守 `/run/padd/ai-input` 与 `/run/padd/ai-mouth` 实体手柄租约（实体手柄操作可随时抢断） |
+| `robot.speech_mouth_enabled` | `true` | 播报机票与语音提示时是否按实时音频音量包络驱动鸭嘴同步张合对口型（未使能时自动静默跳过） |
 | `robot.speak_on_denied` | `true` | 未回 HOME 或动作被安全闸门拦截时，是否语音礼貌提示原因 |
 | `robot.allow_voice_enable` | `true` | 是否允许语音明确口令脱离手柄执行两步使能（含双重防误触校验与上力前语音安全提示） |
 | `robot.chat_react_enabled` | `true` | 正常聊天时自动用轻微官方表情（思考/好奇/调皮/点头等）附和人类（未使能时静默不打扰，带冷却节流） |

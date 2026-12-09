@@ -353,8 +353,11 @@ pub struct RobotConfig {
     pub enabled: bool,
     pub socket_path: String,
     pub padd_input_dir: String,
+    pub padd_mouth_dir: String,
     pub padd_settings_path: String,
     pub padd_lease_enabled: bool,
+    pub speech_mouth_enabled: bool,
+    pub speech_mouth_scale: f64,
     pub mute_expressions: bool,
     pub speak_on_denied: bool,
     pub allow_voice_enable: bool,
@@ -378,8 +381,11 @@ impl Default for RobotConfig {
             enabled: true,
             socket_path: "/run/robotd.sock".into(),
             padd_input_dir: "/run/padd/ai-input".into(),
+            padd_mouth_dir: "/run/padd/ai-mouth".into(),
             padd_settings_path: "/run/padd/input-settings.json".into(),
             padd_lease_enabled: true,
+            speech_mouth_enabled: true,
+            speech_mouth_scale: 1.0,
             mute_expressions: false,
             speak_on_denied: true,
             allow_voice_enable: true,
@@ -618,10 +624,15 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
     cfg.robot.enabled = env.bool("ROBOT_ENABLED", cfg.robot.enabled);
     cfg.robot.socket_path = env.string("ROBOT_SOCKET_PATH", cfg.robot.socket_path.clone());
     cfg.robot.padd_input_dir = env.string("ROBOT_PADD_INPUT_DIR", cfg.robot.padd_input_dir.clone());
+    cfg.robot.padd_mouth_dir = env.string("ROBOT_PADD_MOUTH_DIR", cfg.robot.padd_mouth_dir.clone());
     cfg.robot.padd_settings_path =
         env.string("ROBOT_PADD_SETTINGS_PATH", cfg.robot.padd_settings_path.clone());
     cfg.robot.padd_lease_enabled =
         env.bool("ROBOT_PADD_LEASE_ENABLED", cfg.robot.padd_lease_enabled);
+    cfg.robot.speech_mouth_enabled =
+        env.bool("ROBOT_SPEECH_MOUTH_ENABLED", cfg.robot.speech_mouth_enabled);
+    cfg.robot.speech_mouth_scale =
+        env.f64("ROBOT_SPEECH_MOUTH_SCALE", cfg.robot.speech_mouth_scale);
     cfg.robot.mute_expressions = env.bool("ROBOT_MUTE_EXPRESSIONS", cfg.robot.mute_expressions);
     cfg.robot.speak_on_denied = env.bool("ROBOT_SPEAK_ON_DENIED", cfg.robot.speak_on_denied);
     cfg.robot.allow_voice_enable =

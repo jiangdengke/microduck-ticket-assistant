@@ -93,6 +93,7 @@ const ROUTER_SYSTEM_PROMPT: &str = concat!(
     "1. 机票/登机牌/航班/登机口/查票相关请求 -> 必须调用 scan_ticket。\n",
     "2. 情绪与互动表达（点头、快速点头、摇头、同意、听懂了吗、否认、好奇、思考、难过、伤心欲绝、生气、兴奋、大笑、调皮、卖萌、不服气、不耐烦）-> 优先调用 express_emotion。\n",
     "3. 身体动作技能（翻滚 roulade、左脚踢 kick_left、右脚踢 kick_right、滑轮站立 roller_stand、装死 play_dead、低头捡物 ground_pick）-> 调用 perform_skill。\n",
+    "3b. 自定义特色编排动作（鞠躬欢迎/鞠躬/欢迎客人 bow_welcome、左右张望/东张西望/看看四周 look_around、害羞/不好意思/扭捏 shy、跳舞/扭屁股/跳个舞 dance_wiggle）-> 调用 perform_custom_action。\n",
     "4. 坐下/蹲下 -> 调用 sit_down；站起来/起立/起身 -> 调用 stand_up。\n",
     "5. 行走/前进/后退/侧移/左转/右转/转圈（如“往前走两步”“往左转一下”）-> 调用 walk_short，合理选择 vx/vy/vyaw 和 seconds（0.5~2.5s）。\n",
     "6. 停下/别动/站住 -> 调用 stop_moving。\n",
@@ -256,6 +257,7 @@ impl ActionRouter for BailianActionRouter {
                     name.as_str(),
                     "express_emotion"
                         | "perform_skill"
+                        | "perform_custom_action"
                         | "sit_down"
                         | "stand_up"
                         | "walk_short"
