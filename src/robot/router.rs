@@ -98,9 +98,10 @@ const ROUTER_SYSTEM_PROMPT: &str = concat!(
     "6. 停下/别动/站住 -> 调用 stop_moving。\n",
     "7. 明确的头部朝向（抬头 head_pitch<0、低头 head_pitch>0、向左看 head_yaw>0、向右看 head_yaw<0、歪头 head_roll、头回正全 0）-> 调用 head_pose 或 head_expression。\n",
     "8. 张嘴/闭嘴 -> 调用 mouth_pose；身体升降/倾斜 -> 调用 body_pose。\n",
-    "9. 明确要求上力/使能/回HOME/开机启动运动（如“小鸭使能”“小鸭开机”“小鸭启动”“开始干活”“上力站好”“回HOME”）-> 调用 enable_robot；注意：若只是陈述、询问或讨论使能（如“它现在还没有使能”“怎么使能”“使能了吗”），严禁调用 enable_robot，必须调用 stay_silent。\n",
-    "10. 明确要求卸力/取消使能/关闭力矩/放松休息（如“小鸭卸力”“卸力”“取消使能”“小鸭休息”“小鸭下班”“放松休息”）-> 调用 relax_robot。\n",
-    "11. 与机票和机器人动作都无关的旁人闲聊、环境杂音、仅呼叫名字或听不清的残缺疑问句（如“嗯”“小鸭子”“小鸭子吗”“取消什么”“今天吃什么”）-> 必须调用 stay_silent，保持安静不打扰。"
+    "9. 连续多步动作连招（如“先坐下，然后翻滚一下，然后再坐下”“点头后往前走两步再转一圈”）-> 调用 run_sequence，按顺序把每步填入 steps 数组（例如 [{\"tool\":\"sit_down\",\"arguments\":{}}, {\"tool\":\"perform_skill\",\"arguments\":{\"skill\":\"roulade\"}}, {\"tool\":\"sit_down\",\"arguments\":{}}]）；单步动作不要用 run_sequence，直接调单个工具。\n",
+    "10. 明确要求上力/使能/回HOME/开机启动运动（如“小鸭使能”“小鸭开机”“小鸭启动”“开始干活”“上力站好”“回HOME”）-> 调用 enable_robot；注意：若只是陈述、询问或讨论使能（如“它现在还没有使能”“怎么使能”“使能了吗”），严禁调用 enable_robot，必须调用 stay_silent。\n",
+    "11. 明确要求卸力/取消使能/关闭力矩/放松休息（如“小鸭卸力”“卸力”“取消使能”“小鸭休息”“小鸭下班”“放松休息”）-> 调用 relax_robot。\n",
+    "12. 与机票和机器人动作都无关的旁人闲聊、环境杂音、仅呼叫名字或听不清的残缺疑问句（如“嗯”“小鸭子”“小鸭子吗”“取消什么”“今天吃什么”）-> 必须调用 stay_silent，保持安静不打扰。"
 );
 
 pub struct BailianActionRouter {
@@ -207,40 +208,86 @@ impl ActionRouter for BailianActionRouter {
             .map_err(|e| RouterError::Failed(e.to_string()))?;
         let latency_ms = t0.elapsed().as_millis() as u64;
 
-        let tool_call = resp
+        let tool_calls = resp
             .get("choices")
             .and_then(|c| c.get(0))
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get("tool_calls"))
-            .and_then(|tc| tc.get(0));
+            .and_then(|tc| tc.as_array());
 
-        let Some(call) = tool_call else {
+        let Some(calls) = tool_calls.filter(|arr| !arr.is_empty()) else {
             debug!("百炼动作路由未返回 tool_calls ({latency_ms}ms)，静默忽略");
             return Ok(RouteDecision::StaySilent { latency_ms });
         };
 
-        let name = call
-            .get("function")
-            .and_then(|f| f.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("stay_silent");
-        let raw_args = call
-            .get("function")
-            .and_then(|f| f.get("arguments"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let arguments = match raw_args {
-            Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
-            Value::Object(map) => Value::Object(map),
-            _ => json!({}),
+        let parse_call = |call: &Value| -> (String, Value) {
+            let name = call
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("stay_silent")
+                .to_owned();
+            let raw_args = call
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let arguments = match raw_args {
+                Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
+                Value::Object(map) => Value::Object(map),
+                _ => json!({}),
+            };
+            (name, arguments)
         };
+
+        // If the LLM returned multiple consecutive tool calls instead of `run_sequence`,
+        // automatically pack eligible motion tools into a `run_sequence` combo!
+        if calls.len() > 1 {
+            let mut packed = Vec::new();
+            for call in calls {
+                let (name, args) = parse_call(call);
+                if matches!(
+                    name.as_str(),
+                    "express_emotion"
+                        | "perform_skill"
+                        | "sit_down"
+                        | "stand_up"
+                        | "walk_short"
+                        | "stop_moving"
+                        | "head_pose"
+                        | "head_expression"
+                        | "body_pose"
+                        | "mouth_pose"
+                        | "wait"
+                ) {
+                    packed.push(json!({ "tool": name, "arguments": args }));
+                }
+            }
+            if packed.len() > 1 {
+                let arguments = json!({ "steps": packed });
+                info!(
+                    "百炼动作路由 ({}, {}ms): {:?} -> run_sequence(自动合并 {} 个并发工具调用)",
+                    self.config.router_model,
+                    latency_ms,
+                    cleaned,
+                    packed.len()
+                );
+                return Ok(RouteDecision::RobotAction {
+                    tool: "run_sequence".into(),
+                    arguments,
+                    latency_ms,
+                });
+            }
+        }
+
+        let (name, arguments) = parse_call(&calls[0]);
 
         info!(
             "百炼动作路由 ({}, {}ms): {:?} -> {}({})",
             self.config.router_model, latency_ms, cleaned, name, arguments
         );
 
-        match name {
+        match name.as_str() {
             "stay_silent" | "" => Ok(RouteDecision::StaySilent { latency_ms }),
             "scan_ticket" => Ok(RouteDecision::ScanTicket {
                 user_prompt: format!(
@@ -341,5 +388,37 @@ mod tests {
         let sent_custom = poster.captured.lock().unwrap().clone().unwrap();
         assert_eq!(sent_custom["thinking"]["type"], "disabled");
         assert!(sent_custom.get("enable_thinking").is_none());
+
+        // Multiple tool_calls in one reply auto-pack into run_sequence
+        let multi_poster = Arc::new(FakeRouterPoster {
+            response: json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [
+                            {"type": "function", "function": {"name": "sit_down", "arguments": "{}"}},
+                            {"type": "function", "function": {"name": "perform_skill", "arguments": "{\"skill\":\"roulade\"}"}},
+                            {"type": "function", "function": {"name": "sit_down", "arguments": "{}"}}
+                        ]
+                    }
+                }]
+            }),
+            captured: Mutex::new(None),
+        });
+        let multi_router = BailianActionRouter::with_poster(
+            RobotConfig::default(),
+            "sk-test".into(),
+            String::new(),
+            multi_poster,
+        );
+        match multi_router.route("坐下翻滚再坐下", &cat, 2.5).await.unwrap() {
+            RouteDecision::RobotAction {
+                tool, arguments, ..
+            } => {
+                assert_eq!(tool, "run_sequence");
+                assert_eq!(arguments["steps"].as_array().unwrap().len(), 3);
+                assert_eq!(arguments["steps"][1]["arguments"]["skill"], "roulade");
+            }
+            other => panic!("expected run_sequence, got {other:?}"),
+        }
     }
 }

@@ -223,6 +223,7 @@ ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 | `GET /robot/status` | 查询 `robotd` 连接状态、HOME/力矩就绪度、电量、已加载的 13 项表情与 7 项技能清单 | `http://192.168.0.103:8095/robot/status` |
 | `POST /robot/voice-route` | 测试大模型语音动作路由（`execute: false` 为安全演练不触发舵机） | `curl -X POST http://192.168.0.103:8095/robot/voice-route -H 'Content-Type: application/json' -d '{"text":"往前走两步","execute":false}'` |
 | `POST /robot/action` | 通过安全闸门直接触发单个机器人动作工具 | `curl -X POST http://192.168.0.103:8095/robot/action -H 'Content-Type: application/json' -d '{"tool":"express_emotion","arguments":{"emotion":"yes"}}'` |
+| `POST /robot/sequence` | 顺序执行多步动作连招（最多 8 步，自动衔接起坐姿态与停顿） | `curl -X POST http://192.168.0.103:8095/robot/sequence -H 'Content-Type: application/json' -d '{"steps":[{"tool":"sit_down"},{"tool":"perform_skill","arguments":{"skill":"roulade"}},{"tool":"sit_down"}]}'` |
 | `POST /robot/enable` / `POST /robot/relax` | 脱离手柄一键两步使能（`robot.init` 回 HOME + `robot.enable` 开策略）与即时急停卸力（`robot.relax`） | `curl -X POST http://192.168.0.103:8095/robot/enable` |
 | `POST /robot/home` | 单步仅执行 `robot.init` 回 HOME（不开启行走策略） | `curl -X POST http://192.168.0.103:8095/robot/home` |
 

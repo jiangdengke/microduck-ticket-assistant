@@ -1112,5 +1112,53 @@ async fn test_voice_enable_double_guard_and_instant_relax() {
     );
     assert!(!gate.readiness().await.motion_ready);
 
+    // 5) HTTP POST /robot/sequence runs multi-step combo & suppresses mic only during audible step
+    let mut http_cfg = AppConfig::default();
+    http_cfg.server.host = "127.0.0.1".into();
+    http_cfg.server.port = 0;
+    let mut server = ControlHTTPServer::start(&http_cfg.server, pipeline.clone())
+        .await
+        .unwrap();
+    let addr = server.bound_address();
+    let base = format!("http://{}:{}", addr.ip(), addr.port());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Enable via HTTP POST /robot/enable first
+    let en_resp: Value = client
+        .post(format!("{base}/robot/enable"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(en_resp["ok"], true);
+
+    let seq_resp: Value = client
+        .post(format!("{base}/robot/sequence"))
+        .json(&json!({
+            "steps": [
+                {"tool": "express_emotion", "arguments": {"emotion": "yes"}},
+                {"tool": "wait", "arguments": {"seconds": 0.1}}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seq_resp["ok"], true);
+    assert_eq!(seq_resp["execution"]["tool"], "run_sequence");
+    assert_eq!(seq_resp["execution"]["status"], "completed");
+    assert_eq!(
+        seq_resp["execution"]["arguments"]["steps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    server.stop().await;
     pipeline.stop().await;
 }

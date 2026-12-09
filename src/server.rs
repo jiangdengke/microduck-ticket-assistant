@@ -1,7 +1,7 @@
 //! Lightweight `axum` HTTP control & inspection server (:8095).
 //! Exposes `GET /`, `GET /health`, `GET /frame`, `GET /audio/latest`, `POST /trigger`, `POST /speak`,
-//! plus robot action endpoints: `GET /robot/status`, `POST /robot/action`, `POST /robot/voice-route`,
-//! `POST /robot/enable`, `POST /robot/relax`, `POST /robot/home`.
+//! plus robot action endpoints: `GET /robot/status`, `POST /robot/action`, `POST /robot/sequence`,
+//! `POST /robot/voice-route`, `POST /robot/enable`, `POST /robot/relax`, `POST /robot/home`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use tracing::info;
 
 use crate::config::ServerConfig;
 use crate::pipeline::{PipelineError, TicketAssistantPipeline};
-use crate::robot::RobotError;
+use crate::robot::{RobotError, SequenceStep};
 
 #[derive(Debug, Default, Deserialize)]
 struct TriggerBody {
@@ -42,6 +42,12 @@ struct RobotActionBody {
     tool: String,
     #[serde(default)]
     arguments: Value,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RobotSequenceBody {
+    #[serde(default)]
+    steps: Vec<SequenceStep>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -175,6 +181,28 @@ async fn handle_robot_action(
     }
 }
 
+async fn handle_robot_sequence(
+    State(pipeline): State<Arc<TicketAssistantPipeline>>,
+    Json(body): Json<RobotSequenceBody>,
+) -> Response {
+    if body.steps.is_empty() {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "缺少 steps 动作序列数组" }),
+        );
+    }
+    match pipeline.execute_robot_sequence(&body.steps).await {
+        Ok(rec) => no_store_json(StatusCode::OK, json!({ "ok": true, "execution": rec })),
+        Err(RobotError::Denied(msg)) => {
+            no_store_json(StatusCode::CONFLICT, json!({ "ok": false, "error": msg }))
+        }
+        Err(RobotError::Transport(msg)) => no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "error": msg }),
+        ),
+    }
+}
+
 async fn handle_robot_voice_route(
     State(pipeline): State<Arc<TicketAssistantPipeline>>,
     Json(body): Json<VoiceRouteBody>,
@@ -248,6 +276,7 @@ pub fn build_router(pipeline: Arc<TicketAssistantPipeline>) -> Router {
         .route("/speak", post(handle_speak))
         .route("/robot/status", get(handle_robot_status))
         .route("/robot/action", post(handle_robot_action))
+        .route("/robot/sequence", post(handle_robot_sequence))
         .route("/robot/voice-route", post(handle_robot_voice_route))
         .route("/robot/enable", post(handle_robot_enable))
         .route("/robot/relax", post(handle_robot_relax))

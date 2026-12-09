@@ -27,7 +27,7 @@ use crate::hardware::{
 use crate::lounge::{LoungeDistanceCatalog, extract_gate_from_text};
 use crate::robot::{
     ActionExecutionRecord, ActionRouter, BailianActionRouter, RobotActionGate, RobotError,
-    RouteDecision, match_instant_relax_phrase, match_voice_enable_phrase,
+    RouteDecision, SequenceStep, match_instant_relax_phrase, match_voice_enable_phrase,
 };
 use crate::tts::{AudioFormat, TTSAudio, TTSEngine, build_tts_engine};
 
@@ -498,14 +498,34 @@ impl TicketAssistantPipeline {
 
         let prev_phase = self.get_phase();
         self.set_phase("acting");
-        let audible = gate.is_tool_audible(tool, args);
-        if audible {
-            self.microphone.begin_suppress();
-        }
-        let res = gate.execute_tool(tool, args).await;
-        if audible {
-            self.microphone.end_suppress(None);
-        }
+        let (res, audible) = if tool == "run_sequence" {
+            match RobotActionGate::parse_sequence_steps(args) {
+                Ok(steps) => {
+                    let r = gate
+                        .execute_sequence(&steps, |suppress| {
+                            if suppress {
+                                self.microphone.begin_suppress();
+                            } else {
+                                self.microphone.end_suppress(None);
+                            }
+                        })
+                        .await;
+                    let aud = r.as_ref().map(|rec| rec.audible).unwrap_or(false);
+                    (r, aud)
+                }
+                Err(e) => (Err(e), false),
+            }
+        } else {
+            let audible = gate.is_tool_audible(tool, args);
+            if audible {
+                self.microphone.begin_suppress();
+            }
+            let r = gate.execute_tool(tool, args).await;
+            if audible {
+                self.microphone.end_suppress(None);
+            }
+            (r, audible)
+        };
 
         let record_for_state = match &res {
             Ok(rec) => rec.clone(),
@@ -535,6 +555,14 @@ impl TicketAssistantPipeline {
         };
         self.set_phase(&next_phase);
         res
+    }
+
+    pub async fn execute_robot_sequence(
+        &self,
+        steps: &[SequenceStep],
+    ) -> Result<ActionExecutionRecord, RobotError> {
+        self.execute_robot_tool("run_sequence", &json!({ "steps": steps }))
+            .await
     }
 
     pub async fn route_voice_text(

@@ -93,7 +93,9 @@
     "router_model": "qwen-flash",
     "router_endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
     "router_timeout_s": 15.0,
-    "head_rad": 2.5
+    "head_rad": 2.5,
+    "sequence_step_pause_s": 0.35,
+    "sequence_sit_settle_s": 1.2
   },
   "server": {
     "enabled": true,

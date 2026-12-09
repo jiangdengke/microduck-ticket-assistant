@@ -45,6 +45,21 @@ const ALLOWED_EXPRESSIONS: &[&str] = &[
 const PADD_LEASE_TTL_MS: u64 = 750;
 const PADD_LEASE_MAX_FUTURE_MS: u64 = 1500;
 const PADD_LEASE_MAX_ACTION_SECS: u64 = 20;
+pub const MAX_SEQUENCE_STEPS: usize = 8;
+
+const ALLOWED_SEQUENCE_TOOLS: &[&str] = &[
+    "express_emotion",
+    "perform_skill",
+    "sit_down",
+    "stand_up",
+    "walk_short",
+    "stop_moving",
+    "head_pose",
+    "head_expression",
+    "body_pose",
+    "mouth_pose",
+    "wait",
+];
 
 #[derive(Debug, Error)]
 pub enum RobotError {
@@ -724,6 +739,36 @@ impl RobotCatalog {
             ));
         }
 
+        tools.push(make_tool(
+            "run_sequence",
+            "按顺序连续执行多个小鸭动作连招（2~8 步），例如“先坐下再翻滚然后再坐下”、“先点头再往前走两步再转一圈”。单步动作直接调用单个工具；只有一句话明确要求连续做多个动作时才调用 run_sequence。从坐姿接翻滚/踢腿/行走时系统会自动先站稳再执行，也可显式加入 wait 停顿。",
+            json!({
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_SEQUENCE_STEPS,
+                    "description": "按执行顺序排列的动作步骤数组",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": {
+                                "type": "string",
+                                "enum": ALLOWED_SEQUENCE_TOOLS,
+                                "description": "单步动作工具名（不含 enable_robot / relax_robot）"
+                            },
+                            "arguments": {
+                                "type": "object",
+                                "description": "传给该步骤工具的参数对象；wait 步骤可传 {\"seconds\": 1.0}（0.1~5.0）"
+                            }
+                        },
+                        "required": ["tool"],
+                        "additionalProperties": false
+                    }
+                }
+            }),
+            vec!["steps"],
+        ));
+
         if allow_voice_enable {
             tools.push(make_tool(
                 "enable_robot",
@@ -778,6 +823,34 @@ pub struct ActionExecutionRecord {
     pub audible: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequenceStep {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SequenceStepOutcome {
+    pub index: usize,
+    pub auto_inserted: bool,
+    pub tool: String,
+    pub arguments: Value,
+    pub status: String,
+    pub message: String,
+}
+
+fn step_requires_standing(tool: &str, args: &Value) -> bool {
+    match tool {
+        "walk_short" | "body_pose" => true,
+        "perform_skill" => args
+            .get("skill")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s != "sit_toggle"),
+        _ => false,
+    }
+}
+
 fn check_num(args: &Value, key: &str, lo: f64, hi: f64) -> Result<f64, RobotError> {
     let val = args
         .get(key)
@@ -809,6 +882,7 @@ pub struct RobotActionGate {
     rpc: Arc<dyn RobotRpc>,
     catalog: RwLock<RobotCatalog>,
     action_lock: Mutex<()>,
+    sequence_cancel: AtomicBool,
 }
 
 impl RobotActionGate {
@@ -823,7 +897,59 @@ impl RobotActionGate {
             rpc,
             catalog: RwLock::new(RobotCatalog::default()),
             action_lock: Mutex::new(()),
+            sequence_cancel: AtomicBool::new(false),
         }
+    }
+
+    pub fn cancel_active_sequence(&self) {
+        self.sequence_cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn parse_sequence_steps(args: &Value) -> Result<Vec<SequenceStep>, RobotError> {
+        let raw_steps = args
+            .get("steps")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| RobotError::Denied("run_sequence 缺少 steps 数组参数".into()))?;
+        if raw_steps.is_empty() {
+            return Err(RobotError::Denied("动作序列 steps 不能为空".into()));
+        }
+        if raw_steps.len() > MAX_SEQUENCE_STEPS {
+            return Err(RobotError::Denied(format!(
+                "单次动作连招最多允许 {MAX_SEQUENCE_STEPS} 步"
+            )));
+        }
+        let mut steps = Vec::with_capacity(raw_steps.len());
+        for (idx, item) in raw_steps.iter().enumerate() {
+            let tool = item
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RobotError::Denied(format!("动作序列第 {} 步缺少 tool 字段", idx + 1))
+                })?;
+            if !ALLOWED_SEQUENCE_TOOLS.contains(&tool) {
+                return Err(RobotError::Denied(format!(
+                    "动作序列第 {} 步不允许调用工具：{tool}",
+                    idx + 1
+                )));
+            }
+            let arguments = match item.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                Some(_) => {
+                    return Err(RobotError::Denied(format!(
+                        "动作序列第 {} 步的 arguments 必须是 JSON 对象",
+                        idx + 1
+                    )));
+                }
+            };
+            steps.push(SequenceStep {
+                tool: tool.to_owned(),
+                arguments,
+            });
+        }
+        Ok(steps)
     }
 
     pub fn config(&self) -> &RobotConfig {
@@ -912,9 +1038,18 @@ impl RobotActionGate {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let active_model = bus
-            .get("active_model")
+            .get("scale_use")
             .and_then(|v| v.as_str())
-            .map(str::to_owned);
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                bus.get("active_model").and_then(|m| {
+                    m.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| m.get("name").and_then(|n| n.as_str()).map(str::to_owned))
+                        .or_else(|| m.get("slot").and_then(|n| n.as_str()).map(str::to_owned))
+                })
+            });
         let sitting = policies
             .as_ref()
             .and_then(|p| p.get("sitting"))
@@ -1055,6 +1190,13 @@ impl RobotActionGate {
 
         let deadline = Instant::now() + Duration::from_secs_f64(row.seconds + 2.5);
         while Instant::now() < deadline {
+            if self.sequence_cancel.load(Ordering::SeqCst) {
+                let _ = self
+                    .rpc
+                    .call("robot.do", json!({ "skill": format!("emotion_cancel_{req_id}") }))
+                    .await;
+                return Err(RobotError::Denied("官方表情已被中断".into()));
+            }
             if let Some(l) = lease
                 && let Err(e) = l.ensure_current()
             {
@@ -1127,6 +1269,9 @@ impl RobotActionGate {
         let begin = Instant::now();
         let deadline = begin + Duration::from_secs_f64(entry.timeout_s);
         while Instant::now() < deadline {
+            if self.sequence_cancel.load(Ordering::SeqCst) {
+                return Err(RobotError::Denied("动作已被中断".into()));
+            }
             if let Some(l) = lease {
                 l.ensure_current()?;
             }
@@ -1138,15 +1283,34 @@ impl RobotActionGate {
                 )));
             }
             let active = st.active_model.as_deref().unwrap_or("");
+            let is_idle = matches!(
+                active,
+                "" | "walk" | "stand" | "sit" | "hold" | "walking" | "held"
+            );
             if active == target || active.starts_with(&format!("{target}:")) {
                 saw_running = true;
-            } else if saw_running && matches!(active, "" | "walk" | "stand" | "sit") {
+            } else if saw_running && is_idle {
+                if target != "rise" || st.sitting == Some(false) {
+                    return Ok(ActionExecutionRecord {
+                        tool: "perform_skill".into(),
+                        arguments: json!({ "skill": skill_name }),
+                        accepted: true,
+                        status: "completed".into(),
+                        message: format!("已完成动作：{skill_name}"),
+                        audible: false,
+                    });
+                }
+            } else if target == "rise"
+                && st.sitting == Some(false)
+                && is_idle
+                && begin.elapsed() >= Duration::from_millis(250)
+            {
                 return Ok(ActionExecutionRecord {
                     tool: "perform_skill".into(),
                     arguments: json!({ "skill": skill_name }),
                     accepted: true,
                     status: "completed".into(),
-                    message: format!("已完成动作：{skill_name}"),
+                    message: "已完成站起动作".into(),
                     audible: false,
                 });
             }
@@ -1172,33 +1336,73 @@ impl RobotActionGate {
         })
     }
 
-    /// Execute one AI/HTTP robot tool under full safety gate & `padd` input lease.
-    pub async fn execute_tool(
+    async fn interruptible_sleep(&self, seconds: f64) -> Result<(), RobotError> {
+        if seconds <= 0.0 {
+            return Ok(());
+        }
+        let until = Instant::now() + Duration::from_secs_f64(seconds);
+        let mut last_ready_check = Instant::now();
+        while Instant::now() < until {
+            if self.sequence_cancel.load(Ordering::SeqCst) {
+                return Err(RobotError::Denied("动作连招已被中断".into()));
+            }
+            if last_ready_check.elapsed() >= Duration::from_millis(300) {
+                self.require_ready().await?;
+                last_ready_check = Instant::now();
+            }
+            let rem = until.saturating_duration_since(Instant::now());
+            tokio::time::sleep(rem.min(Duration::from_millis(80))).await;
+        }
+        Ok(())
+    }
+
+    async fn wait_seated_settle(
+        &self,
+        lease: &Option<PaddInputLease>,
+        settle_s: f64,
+    ) -> Result<(), RobotError> {
+        let deadline = Instant::now() + Duration::from_secs_f64(3.5);
+        while Instant::now() < deadline {
+            if self.sequence_cancel.load(Ordering::SeqCst) {
+                return Err(RobotError::Denied("坐下动作已被中断".into()));
+            }
+            if let Some(l) = lease {
+                l.ensure_current()?;
+            }
+            let st = self.readiness().await;
+            if !st.motion_ready {
+                return Err(RobotError::Denied(format!(
+                    "坐下中断：{}",
+                    st.blockers.join("；")
+                )));
+            }
+            if st.sitting == Some(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if settle_s > 0.0 {
+            let until = Instant::now() + Duration::from_secs_f64(settle_s);
+            while Instant::now() < until {
+                if self.sequence_cancel.load(Ordering::SeqCst) {
+                    return Err(RobotError::Denied("坐下动作已被中断".into()));
+                }
+                if let Some(l) = lease {
+                    l.ensure_current()?;
+                }
+                let rem = until.saturating_duration_since(Instant::now());
+                tokio::time::sleep(rem.min(Duration::from_millis(80))).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_single_unlocked(
         &self,
         tool: &str,
         args: &Value,
+        sit_settle_s: f64,
     ) -> Result<ActionExecutionRecord, RobotError> {
-        if tool == "stay_silent" {
-            return Ok(ActionExecutionRecord {
-                tool: "stay_silent".into(),
-                arguments: json!({}),
-                accepted: true,
-                status: "silence_no_action".into(),
-                message: "保持安静".into(),
-                audible: false,
-            });
-        }
-
-        let _lock = self
-            .action_lock
-            .try_lock()
-            .map_err(|_| RobotError::Denied("已有动作正在执行中，本次不排队".into()))?;
-
-        // Ensure catalog is populated at least once.
-        if self.catalog().is_empty() {
-            let _ = self.refresh_catalog().await;
-        }
-
         let state = self.require_ready().await?;
         let mut lease = self.acquire_lease_if_enabled().await?;
 
@@ -1226,6 +1430,9 @@ impl RobotActionGate {
                         } else {
                             self.send_checked("robot.do", json!({ "skill": "sit_toggle" }))
                                 .await?;
+                            if sit_settle_s > 0.0 {
+                                self.wait_seated_settle(&lease, sit_settle_s).await?;
+                            }
                             Ok(ActionExecutionRecord {
                                 tool: "perform_skill".into(),
                                 arguments: json!({ "skill": "sit_toggle" }),
@@ -1270,6 +1477,9 @@ impl RobotActionGate {
                     if target_sit {
                         self.send_checked("robot.do", json!({ "skill": "sit_toggle" }))
                             .await?;
+                        if sit_settle_s > 0.0 {
+                            self.wait_seated_settle(&lease, sit_settle_s).await?;
+                        }
                         Ok(ActionExecutionRecord {
                             tool: tool.into(),
                             arguments: json!({}),
@@ -1295,6 +1505,10 @@ impl RobotActionGate {
                     let until = Instant::now() + Duration::from_secs_f64(seconds);
                     let mut walk_err: Option<RobotError> = None;
                     while Instant::now() < until {
+                        if self.sequence_cancel.load(Ordering::SeqCst) {
+                            walk_err = Some(RobotError::Denied("行走动作已被中断".into()));
+                            break;
+                        }
                         if let Some(l) = &lease
                             && let Err(e) = l.ensure_current()
                         {
@@ -1454,8 +1668,212 @@ impl RobotActionGate {
         result
     }
 
+    /// Execute one AI/HTTP robot tool under full safety gate & `padd` input lease.
+    pub async fn execute_tool(
+        &self,
+        tool: &str,
+        args: &Value,
+    ) -> Result<ActionExecutionRecord, RobotError> {
+        if tool == "stay_silent" {
+            return Ok(ActionExecutionRecord {
+                tool: "stay_silent".into(),
+                arguments: json!({}),
+                accepted: true,
+                status: "silence_no_action".into(),
+                message: "保持安静".into(),
+                audible: false,
+            });
+        }
+        if tool == "run_sequence" {
+            let steps = Self::parse_sequence_steps(args)?;
+            return self.execute_sequence(&steps, |_| {}).await;
+        }
+
+        let _lock = self
+            .action_lock
+            .try_lock()
+            .map_err(|_| RobotError::Denied("已有动作正在执行中，本次不排队".into()))?;
+        self.sequence_cancel.store(false, Ordering::SeqCst);
+
+        // Ensure catalog is populated at least once.
+        if self.catalog().is_empty() {
+            let _ = self.refresh_catalog().await;
+        }
+
+        self.execute_single_unlocked(tool, args, 0.0).await
+    }
+
+    /// Execute a multi-step action combo sequentially with fresh per-step `padd` leases,
+    /// automatic seated -> standing posture transitions, settle waits, and instant cancel support.
+    pub async fn execute_sequence<F>(
+        &self,
+        steps: &[SequenceStep],
+        mut on_audible_change: F,
+    ) -> Result<ActionExecutionRecord, RobotError>
+    where
+        F: FnMut(bool) + Send,
+    {
+        if steps.is_empty() {
+            return Err(RobotError::Denied("动作序列不能为空".into()));
+        }
+        if steps.len() > MAX_SEQUENCE_STEPS {
+            return Err(RobotError::Denied(format!(
+                "单次动作连招最多允许 {MAX_SEQUENCE_STEPS} 步"
+            )));
+        }
+
+        let _lock = self
+            .action_lock
+            .try_lock()
+            .map_err(|_| RobotError::Denied("已有动作正在执行中，本次不排队".into()))?;
+        self.sequence_cancel.store(false, Ordering::SeqCst);
+
+        if self.catalog().is_empty() {
+            let _ = self.refresh_catalog().await;
+        }
+        self.require_ready().await?;
+
+        let has_sit_toggle = self
+            .catalog()
+            .skills
+            .iter()
+            .any(|s| s.name == "sit_toggle");
+        let step_pause = self.config.sequence_step_pause_s.max(0.0);
+        let sit_settle = self.config.sequence_sit_settle_s.max(0.0);
+
+        let mut outcomes: Vec<SequenceStepOutcome> = Vec::with_capacity(steps.len() + 2);
+        let mut any_audible = false;
+
+        info!("开始执行动作连招（共 {} 步）", steps.len());
+
+        for (idx, step) in steps.iter().enumerate() {
+            if self.sequence_cancel.load(Ordering::SeqCst) {
+                return Err(RobotError::Denied(format!(
+                    "动作连招在第 {} 步前被中断",
+                    idx + 1
+                )));
+            }
+            if !ALLOWED_SEQUENCE_TOOLS.contains(&step.tool.as_str()) {
+                return Err(RobotError::Denied(format!(
+                    "连招第 {} 步包含不允许的工具：{}",
+                    idx + 1,
+                    step.tool
+                )));
+            }
+
+            if step.tool == "wait" {
+                let seconds = if step.arguments.get("seconds").is_some() {
+                    check_num(&step.arguments, "seconds", 0.1, 5.0)?
+                } else {
+                    1.0
+                };
+                info!("连招第 {}/{} 步: wait({seconds:.1}s)", idx + 1, steps.len());
+                self.interruptible_sleep(seconds).await?;
+                outcomes.push(SequenceStepOutcome {
+                    index: idx + 1,
+                    auto_inserted: false,
+                    tool: "wait".into(),
+                    arguments: json!({ "seconds": seconds }),
+                    status: "completed".into(),
+                    message: format!("停顿 {seconds:.1} 秒"),
+                });
+                continue;
+            }
+
+            // Automatic posture bridge: if sitting and the next step requires standing, stand up first!
+            if has_sit_toggle && step_requires_standing(&step.tool, &step.arguments) {
+                let st = self.require_ready().await?;
+                if st.sitting == Some(true) {
+                    info!(
+                        "连招第 {}/{} 步（{}）前检测到坐姿，自动先执行 stand_up 起身",
+                        idx + 1,
+                        steps.len(),
+                        step.tool
+                    );
+                    let stand_rec = self
+                        .execute_single_unlocked("stand_up", &json!({}), 0.0)
+                        .await
+                        .map_err(|e| {
+                            RobotError::Denied(format!(
+                                "连招第 {} 步自动起身失败：{e}",
+                                idx + 1
+                            ))
+                        })?;
+                    outcomes.push(SequenceStepOutcome {
+                        index: idx + 1,
+                        auto_inserted: true,
+                        tool: stand_rec.tool,
+                        arguments: stand_rec.arguments,
+                        status: stand_rec.status,
+                        message: format!("自动衔接起身：{}", stand_rec.message),
+                    });
+                    if step_pause > 0.0 {
+                        self.interruptible_sleep(step_pause.max(0.45)).await?;
+                    }
+                }
+            }
+
+            info!(
+                "连招第 {}/{} 步: {}({})",
+                idx + 1,
+                steps.len(),
+                step.tool,
+                step.arguments
+            );
+            let audible = self.is_tool_audible(&step.tool, &step.arguments);
+            if audible {
+                any_audible = true;
+                on_audible_change(true);
+            }
+            let step_res = self
+                .execute_single_unlocked(&step.tool, &step.arguments, sit_settle)
+                .await;
+            if audible {
+                on_audible_change(false);
+            }
+            let rec = step_res.map_err(|e| {
+                RobotError::Denied(format!("连招第 {} 步（{}）中断：{e}", idx + 1, step.tool))
+            })?;
+            outcomes.push(SequenceStepOutcome {
+                index: idx + 1,
+                auto_inserted: false,
+                tool: rec.tool,
+                arguments: rec.arguments,
+                status: rec.status,
+                message: rec.message,
+            });
+
+            if idx + 1 < steps.len() && step_pause > 0.0 {
+                self.interruptible_sleep(step_pause).await?;
+            }
+        }
+
+        let summary = outcomes
+            .iter()
+            .map(|o| {
+                if o.auto_inserted {
+                    format!("自动{}", o.tool)
+                } else {
+                    o.tool.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        info!("动作连招全部完成（{} 步）：{summary}", outcomes.len());
+
+        Ok(ActionExecutionRecord {
+            tool: "run_sequence".into(),
+            arguments: json!({ "steps": outcomes }),
+            accepted: true,
+            status: "completed".into(),
+            message: format!("已完成 {} 步动作连招（{summary}）", outcomes.len()),
+            audible: any_audible,
+        })
+    }
+
     /// Explicit operator-only emergency torque-off (`robot.relax`).
     pub async fn operator_relax(&self) -> Result<Value, RobotError> {
+        self.cancel_active_sequence();
         warn!("收到卸力指令 (robot.relax)");
         self.rpc.call("robot.relax", json!({})).await
     }
@@ -1588,6 +2006,7 @@ impl RobotActionGate {
 
     /// Immediate torque-off (`robot.relax`), intentionally bypassing `action_lock` for safety.
     pub async fn relax_motion(&self) -> Result<ActionExecutionRecord, RobotError> {
+        self.cancel_active_sequence();
         warn!("执行急停卸力：robot.relax");
         let reply = self.rpc.call("robot.relax", json!({})).await?;
         if reply.get("accepted").and_then(|v| v.as_bool()) == Some(false) {
@@ -1981,5 +2400,135 @@ mod tests {
         let enable_pos = methods.iter().position(|m| m == "robot.enable").unwrap();
         let relax_pos = methods.iter().position(|m| m == "robot.relax").unwrap();
         assert!(init_pos < enable_pos && enable_pos < relax_pos);
+    }
+
+    #[tokio::test]
+    async fn test_run_sequence_auto_stands_up_between_sit_and_roulade() {
+        struct SeqRpc {
+            sitting: AtomicBool,
+            active_label: StdMutex<String>,
+            skills_called: StdMutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl RobotRpc for SeqRpc {
+            async fn call(&self, method: &str, params: Value) -> Result<Value, RobotError> {
+                match method {
+                    "robot.skills" => Ok(json!({
+                        "built_in": ["ground_pick", "sit_toggle"],
+                        "skills": [{"name": "roulade", "duration": 0.2, "unwind_s": 0.0}],
+                        "expressions": [
+                            {"name": "yes", "label": "点头", "meaning": "肯定", "skill": "emotion_yes", "silent_skill": "emotion_silent_yes", "silent": false, "seconds": 0.5}
+                        ],
+                        "head_limits": {"axes": {}}
+                    })),
+                    "robot.busStatus" => {
+                        let label = {
+                            let mut g = self.active_label.lock().unwrap();
+                            let cur = g.clone();
+                            // After reporting the skill once, return to idle "hold"
+                            if cur == "roulade" || cur == "rise" {
+                                *g = "hold".into();
+                            }
+                            cur
+                        };
+                        Ok(json!({
+                            "fresh_sample": true,
+                            "mode": "motion",
+                            "phase": "control",
+                            "homed": true,
+                            "policy_enabled": true,
+                            "torque_off_pending": false,
+                            "scale_use": label,
+                            "active_model": {"slot": "walk", "sha256": "abc"},
+                            "native": {"torque_state_confirmed": true, "imu_ready": true}
+                        }))
+                    }
+                    "robot.policies" => {
+                        Ok(json!({ "sitting": self.sitting.load(Ordering::SeqCst) }))
+                    }
+                    "robot.health" => {
+                        Ok(json!({ "battery": {"percent": 80.0}, "cpu_temp_c": 50.0 }))
+                    }
+                    "robot.do" => {
+                        let skill = params.get("skill").and_then(|v| v.as_str()).unwrap_or("");
+                        self.skills_called.lock().unwrap().push(skill.to_owned());
+                        if skill == "sit_toggle" {
+                            let was_sitting = self.sitting.load(Ordering::SeqCst);
+                            if was_sitting {
+                                self.sitting.store(false, Ordering::SeqCst);
+                                *self.active_label.lock().unwrap() = "rise".into();
+                            } else {
+                                self.sitting.store(true, Ordering::SeqCst);
+                                *self.active_label.lock().unwrap() = "sit".into();
+                            }
+                        } else if skill == "roulade" {
+                            *self.active_label.lock().unwrap() = "roulade".into();
+                        }
+                        Ok(json!({ "accepted": true }))
+                    }
+                    _ => Ok(json!({ "accepted": true })),
+                }
+            }
+        }
+
+        // Security validation: forbidden tools and oversized sequences must be rejected
+        assert!(
+            RobotActionGate::parse_sequence_steps(&json!({
+                "steps": [{"tool": "enable_robot"}]
+            }))
+            .is_err()
+        );
+        assert!(
+            RobotActionGate::parse_sequence_steps(&json!({
+                "steps": [{"tool": "run_sequence", "arguments": {"steps": []}}]
+            }))
+            .is_err()
+        );
+        let too_many: Vec<Value> = (0..=MAX_SEQUENCE_STEPS)
+            .map(|_| json!({"tool": "wait", "arguments": {"seconds": 0.1}}))
+            .collect();
+        assert!(RobotActionGate::parse_sequence_steps(&json!({"steps": too_many})).is_err());
+
+        let rpc = Arc::new(SeqRpc {
+            sitting: AtomicBool::new(false),
+            active_label: StdMutex::new("hold".into()),
+            skills_called: StdMutex::new(Vec::new()),
+        });
+        let gate = RobotActionGate::with_rpc(
+            RobotConfig {
+                padd_lease_enabled: false,
+                sequence_step_pause_s: 0.0,
+                sequence_sit_settle_s: 0.05,
+                ..Default::default()
+            },
+            rpc.clone(),
+        );
+        gate.refresh_catalog().await.unwrap();
+
+        let rec = gate
+            .execute_tool(
+                "run_sequence",
+                &json!({
+                    "steps": [
+                        {"tool": "sit_down", "arguments": {}},
+                        {"tool": "perform_skill", "arguments": {"skill": "roulade"}},
+                        {"tool": "sit_down", "arguments": {}}
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(rec.accepted);
+        assert_eq!(rec.tool, "run_sequence");
+        assert_eq!(rec.status, "completed");
+        // Verify exact physical sequence: sit_toggle (sit) -> auto sit_toggle (rise) -> roulade -> sit_toggle (sit)
+        let called = rpc.skills_called.lock().unwrap().clone();
+        assert_eq!(called, vec!["sit_toggle", "sit_toggle", "roulade", "sit_toggle"]);
+        assert!(rpc.sitting.load(Ordering::SeqCst));
+        let steps_out = rec.arguments["steps"].as_array().unwrap();
+        assert_eq!(steps_out.len(), 4);
+        assert_eq!(steps_out[1]["auto_inserted"], true);
+        assert_eq!(steps_out[1]["tool"], "stand_up");
     }
 }

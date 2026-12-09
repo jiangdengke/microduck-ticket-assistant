@@ -364,6 +364,8 @@ pub struct RobotConfig {
     pub router_endpoint: String,
     pub router_timeout_s: f64,
     pub head_rad: f64,
+    pub sequence_step_pause_s: f64,
+    pub sequence_sit_settle_s: f64,
 }
 
 impl Default for RobotConfig {
@@ -384,6 +386,8 @@ impl Default for RobotConfig {
                 .into(),
             router_timeout_s: 15.0,
             head_rad: 2.5,
+            sequence_step_pause_s: 0.35,
+            sequence_sit_settle_s: 1.2,
         }
     }
 }
