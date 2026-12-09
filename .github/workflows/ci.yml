@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  secret-guard:
+    name: Secret & Hygiene Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify no real .env or leaked API keys are tracked
+        run: |
+          set -euo pipefail
+          if git ls-files --error-unmatch .env >/dev/null 2>&1; then
+            echo "::error::禁止将 .env 纳入 Git 跟踪！"
+            exit 1
+          fi
+          # Fail if any tracked file outside tests/ contains a real sk-... secret token.
+          LEAKS=$(git grep -nE 'sk-[A-Za-z0-9]{20,}|sk-wb2a-[A-Za-z0-9_-]+' -- ':!tests/*' ':!*.onnx' ':!Cargo.lock' ':!.github/workflows/ci.yml' || true)
+          if [ -n "$LEAKS" ]; then
+            echo "::error::检测到疑似真实 API Key 明文："
+            echo "$LEAKS"
+            exit 1
+          fi
+          echo "Secret guard passed."
+
+  lint-and-test:
+    name: Clippy & Tests (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Unit & Integration Tests
+        run: cargo test --all-targets
+
+  arm64-cross-build:
+    name: ARM64 Board Build (Radxa ZERO 3W)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - uses: taiki-e/install-action@cargo-zigbuild
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64-board
+
+      - name: Cross-compile ARM64 release binary (cargo board)
+        run: cargo board
+
+      - name: Verify ARM64 ELF artifact
+        run: |
+          set -euo pipefail
+          BIN="target/aarch64-unknown-linux-gnu/release/ticket-assistant"
+          ls -lh "$BIN"
+          file "$BIN"
+          file "$BIN" | grep -q "ARM aarch64"

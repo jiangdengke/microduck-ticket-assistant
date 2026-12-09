@@ -1,5 +1,9 @@
 # Microduck 鸭子本机独立版：机票识别语音助手（Rust）
 
+[![CI](https://github.com/jiangdengke/microduck-ticket-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/jiangdengke/microduck-ticket-assistant/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jiangdengke/microduck-ticket-assistant)](https://github.com/jiangdengke/microduck-ticket-assistant/releases)
+[![Target](https://img.shields.io/badge/target-ARM64%20(Radxa%20ZERO%203W)-orange)](.cargo/config.toml)
+
 直接运行在 Microduck 鸭子本机（Radxa ZERO 3W / Debian ARM64）上的 **Rust 原生单二进制**语音 + 视觉机票识别助手，与官方固件栈（`robotd` / `mediad` / `padd` / `tofd`）保持统一，开机自启、零 `.venv`、脱离电脑即可工作：
 
 - **HAT 麦克风 + 本地 Silero ONNX 神经网络人声检测**：通过 ALSA（`plughw:aic3104`）采集板载右声道（`Mic3R`）16kHz 音频流，自动启用 `aic3104` 硬件高通滤波（`ADC HPF`）消除直流漂移；通过 `ort`（`load-dynamic`）复用板载已预装的 `libonnxruntime.so`（与官方 `robotd` 方案一致，内嵌官方 `silero_vad.onnx`，缺失时自动回退自适应能量 VAD），精准过滤敲键盘、抖动纸张、碰桌等非人声杂音，并在捕获有效人声瞬间并行播放 95ms 轻柔提示音“叮”。

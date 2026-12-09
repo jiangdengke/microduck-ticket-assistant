@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Gate (Clippy & Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Unit & Integration Tests
+        run: cargo test --all-targets
+
+  publish:
+    name: Build ARM64 & Publish GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - uses: taiki-e/install-action@cargo-zigbuild
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64-board
+
+      - name: Cross-compile ARM64 release binary (cargo board)
+        run: cargo board
+
+      - name: Package ARM64 tarball & SHA256SUMS
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="ticket-assistant-${TAG}-linux-aarch64"
+          mkdir -p "dist/${PKG_NAME}/assets"
+          cp target/aarch64-unknown-linux-gnu/release/ticket-assistant "dist/${PKG_NAME}/"
+          chmod +x "dist/${PKG_NAME}/ticket-assistant"
+          cp config.example.json .env.example ticket-assistant.service README.md "dist/${PKG_NAME}/"
+          cp assets/lounge_distances.json "dist/${PKG_NAME}/assets/"
+          file "dist/${PKG_NAME}/ticket-assistant" | grep -q "ARM aarch64"
+          tar -czf "dist/${PKG_NAME}.tar.gz" -C dist "${PKG_NAME}"
+          (cd dist && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Prepare Chinese Release Notes from annotated tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_TYPE=$(git cat-file -t "$TAG" 2>/dev/null || echo "unknown")
+          TAG_BODY=""
+          if [ "$TAG_TYPE" = "tag" ]; then
+            RAW_MSG=$(git for-each-ref "refs/tags/${TAG}" --format='%(contents)')
+            # Strip leading title line like "发布 v0.3.0" if present
+            TAG_BODY=$(printf '%s\n' "$RAW_MSG" | sed '1{/^发布 /d;}' | sed '/./,$!d')
+          fi
+          if [ -z "$TAG_BODY" ]; then
+            TAG_BODY="- 发布 ${TAG} 版本"
+          fi
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## 更新内容
+          ${TAG_BODY}
+
+          ## 验证
+          - GitHub Actions CI：\`cargo clippy --all-targets -- -D warnings\` 零警告通过
+          - GitHub Actions CI：\`cargo test --all-targets\` 全部单元与集成测试通过
+          - GitHub Actions CD：云端干净环境交叉编译 \`aarch64-unknown-linux-gnu.2.31\` 产物并校验 ELF 架构
+
+          ## 产物
+          - \`ticket-assistant-${TAG}-linux-aarch64.tar.gz\`（Radxa ZERO 3W / ARM64 原生单二进制 + 配置模板 + systemd 服务单元 + V17 测距表）
+          - \`SHA256SUMS.txt\`（SHA-256 校验文件）
+          EOF
+          cat dist/RELEASE_NOTES.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PKG="dist/ticket-assistant-${TAG}-linux-aarch64.tar.gz"
+          SUMS="dist/SHA256SUMS.txt"
+          FLAGS=()
+          if [[ "$TAG" == *-* ]]; then
+            FLAGS+=(--prerelease)
+          else
+            FLAGS+=(--latest)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file dist/RELEASE_NOTES.md --draft=false "${FLAGS[@]}"
+            gh release upload "$TAG" "$PKG" "$SUMS" --clobber
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file dist/RELEASE_NOTES.md "${FLAGS[@]}" "$PKG" "$SUMS"
+          fi
