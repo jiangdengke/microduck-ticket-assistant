@@ -1285,12 +1285,14 @@ impl RobotActionGate {
             let active = st.active_model.as_deref().unwrap_or("");
             let is_idle = matches!(
                 active,
-                "" | "walk" | "stand" | "sit" | "hold" | "walking" | "held"
+                "" | "walk" | "stand" | "sit" | "hold" | "walking" | "held" | "joint_uniform"
             );
             if active == target || active.starts_with(&format!("{target}:")) {
                 saw_running = true;
             } else if saw_running && is_idle {
                 if target != "rise" || st.sitting == Some(false) {
+                    let ms = begin.elapsed().as_millis();
+                    info!("robotd 技能完成 ({skill_name}, target={target}, active={active}, {ms}ms)");
                     return Ok(ActionExecutionRecord {
                         tool: "perform_skill".into(),
                         arguments: json!({ "skill": skill_name }),
@@ -1305,6 +1307,8 @@ impl RobotActionGate {
                 && is_idle
                 && begin.elapsed() >= Duration::from_millis(250)
             {
+                let ms = begin.elapsed().as_millis();
+                info!("robotd 站起确认完成 (active={active}, {ms}ms)");
                 return Ok(ActionExecutionRecord {
                     tool: "perform_skill".into(),
                     arguments: json!({ "skill": skill_name }),
@@ -2425,9 +2429,9 @@ mod tests {
                         let label = {
                             let mut g = self.active_label.lock().unwrap();
                             let cur = g.clone();
-                            // After reporting the skill once, return to idle "hold"
+                            // After reporting the skill once, return to real firmware idle "joint_uniform"
                             if cur == "roulade" || cur == "rise" {
-                                *g = "hold".into();
+                                *g = "joint_uniform".into();
                             }
                             cur
                         };
@@ -2491,7 +2495,7 @@ mod tests {
 
         let rpc = Arc::new(SeqRpc {
             sitting: AtomicBool::new(false),
-            active_label: StdMutex::new("hold".into()),
+            active_label: StdMutex::new("joint_uniform".into()),
             skills_called: StdMutex::new(Vec::new()),
         });
         let gate = RobotActionGate::with_rpc(
