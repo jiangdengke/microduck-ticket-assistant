@@ -149,12 +149,12 @@ impl SpectralDenoiser {
 
         // Remove per-chunk DC offset gently and push normalized floats into input FIFO.
         let mut mean = 0.0_f32;
-        for pair in pcm16.chunks_exact(2) {
-            mean += i16::from_le_bytes([pair[0], pair[1]]) as f32;
+        for pair in pcm16.as_chunks::<2>().0 {
+            mean += i16::from_le_bytes(*pair) as f32;
         }
         mean /= n_samples as f32;
-        for pair in pcm16.chunks_exact(2) {
-            let s = (i16::from_le_bytes([pair[0], pair[1]]) as f32 - mean) / 32768.0;
+        for pair in pcm16.as_chunks::<2>().0 {
+            let s = (i16::from_le_bytes(*pair) as f32 - mean) / 32768.0;
             self.in_ring.push_back(s);
         }
 
@@ -259,8 +259,8 @@ pub fn boost_pcm16_soft_limit(pcm16: &[u8], gain: f32) -> Vec<u8> {
         return pcm16.to_vec();
     }
     let mut out = Vec::with_capacity(pcm16.len());
-    for pair in pcm16.chunks_exact(2) {
-        let x = (i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0) * gain;
+    for pair in pcm16.as_chunks::<2>().0 {
+        let x = (i16::from_le_bytes(*pair) as f32 / 32768.0) * gain;
         // Soft saturation past ±0.85 preserves linear waveform below 0.85 while preventing hard clip.
         let y = if x.abs() <= 0.85 {
             x
@@ -290,9 +290,11 @@ mod tests {
     fn rms(pcm: &[u8]) -> f32 {
         let n = (pcm.len() / 2).max(1) as f32;
         let sum: f32 = pcm
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| {
-                let s = i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.0;
+                let s = i16::from_le_bytes(*p) as f32 / 32768.0;
                 s * s
             })
             .sum();
@@ -307,9 +309,9 @@ mod tests {
             let a = tone_pcm(218.0, 0.08, 320);
             let b = tone_pcm(800.0, 0.08, 320);
             let mut m = Vec::with_capacity(640);
-            for (pa, pb) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
-                let va = i16::from_le_bytes([pa[0], pa[1]]) as i32;
-                let vb = i16::from_le_bytes([pb[0], pb[1]]) as i32;
+            for (pa, pb) in a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0) {
+                let va = i16::from_le_bytes(*pa) as i32;
+                let vb = i16::from_le_bytes(*pb) as i32;
                 m.extend_from_slice(&((va + vb).clamp(-32768, 32767) as i16).to_le_bytes());
             }
             m
@@ -334,9 +336,9 @@ mod tests {
         // 2) Inject a speech-band burst (1400 Hz, amp 0.05) mixed INTO the loud hum -> must survive!
         let voice = tone_pcm(1400.0, 0.05, 320);
         let mut mixed = Vec::with_capacity(640);
-        for (ph, pv) in hum.chunks_exact(2).zip(voice.chunks_exact(2)) {
-            let vh = i16::from_le_bytes([ph[0], ph[1]]) as i32;
-            let vv = i16::from_le_bytes([pv[0], pv[1]]) as i32;
+        for (ph, pv) in hum.as_chunks::<2>().0.iter().zip(voice.as_chunks::<2>().0) {
+            let vh = i16::from_le_bytes(*ph) as i32;
+            let vv = i16::from_le_bytes(*pv) as i32;
             mixed.extend_from_slice(&((vh + vv).clamp(-32768, 32767) as i16).to_le_bytes());
         }
         let mut clean_voice = Vec::new();

@@ -126,8 +126,8 @@ pub fn normalize_pcm16_for_asr(pcm16: &[u8], target_peak: f64, max_gain: f64) ->
     let n = pcm16.len() / 2;
     let mut samples = Vec::with_capacity(n);
     let mut sum = 0.0f64;
-    for chunk in pcm16.chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64;
+    for chunk in pcm16.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(*chunk) as f64;
         sum += s;
         samples.push(s);
     }
@@ -159,10 +159,10 @@ pub fn extract_channel_s16le(stereo_pcm16: &[u8], channel: &str) -> Vec<u8> {
     if stereo_pcm16.len() < 4 {
         return Vec::new();
     }
-    let usable = stereo_pcm16.len() - (stereo_pcm16.len() % 4);
+    let (frames, _) = stereo_pcm16.as_chunks::<4>();
     let offset = if channel == "right" { 2 } else { 0 };
-    let mut out = Vec::with_capacity(usable / 2);
-    for frame in stereo_pcm16[..usable].chunks_exact(4) {
+    let mut out = Vec::with_capacity(frames.len() * 2);
+    for frame in frames {
         out.push(frame[offset]);
         out.push(frame[offset + 1]);
     }
@@ -176,14 +176,14 @@ pub fn measure_pcm16(pcm16: &[u8]) -> (f64, f64, f64) {
     }
     let n = pcm16.len() / 2;
     let mut sum = 0.0f64;
-    for chunk in pcm16.chunks_exact(2) {
-        sum += i16::from_le_bytes([chunk[0], chunk[1]]) as f64;
+    for chunk in pcm16.as_chunks::<2>().0 {
+        sum += i16::from_le_bytes(*chunk) as f64;
     }
     let mean = sum / n as f64;
     let mut energy = 0.0f64;
     let mut peak_ac = 0.0f64;
-    for chunk in pcm16.chunks_exact(2) {
-        let centered = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 - mean;
+    for chunk in pcm16.as_chunks::<2>().0 {
+        let centered = i16::from_le_bytes(*chunk) as f64 - mean;
         energy += centered * centered;
         let a = centered.abs();
         if a > peak_ac {
@@ -304,8 +304,8 @@ impl OrtSileroVad {
     fn run_chunk_inner(&mut self, chunk_1024_bytes: &[u8]) -> Result<f32, String> {
         let mut input = Vec::with_capacity(64 + 512);
         input.extend_from_slice(&self.context);
-        for pair in chunk_1024_bytes.chunks_exact(2).take(512) {
-            let s = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
+        for pair in chunk_1024_bytes.as_chunks::<2>().0.iter().take(512) {
+            let s = i16::from_le_bytes(*pair) as f32 / 32768.0;
             input.push(s);
         }
         while input.len() < 576 {
@@ -1169,12 +1169,16 @@ mod tests {
         let right = extract_channel_s16le(&stereo, "right");
         let left = extract_channel_s16le(&stereo, "left");
         let right_i16: Vec<i16> = right
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect();
         let left_i16: Vec<i16> = left
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect();
         assert_eq!(right_i16, vec![1000, -2000, 3000, -4000]);
         assert_eq!(left_i16, vec![0, 0, 0, 0]);

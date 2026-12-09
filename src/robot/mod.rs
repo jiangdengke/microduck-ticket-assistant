@@ -523,8 +523,8 @@ pub fn compute_mouth_envelope(
             continue;
         }
         let mut energy = 0.0_f64;
-        for pair in chunk.chunks_exact(2) {
-            let s = i16::from_le_bytes([pair[0], pair[1]]) as f64;
+        for pair in chunk.as_chunks::<2>().0 {
+            let s = i16::from_le_bytes(*pair) as f64;
             energy += s * s;
         }
         let rms = (energy / count as f64).sqrt() / 32768.0;
