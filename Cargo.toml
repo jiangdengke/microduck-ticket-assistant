@@ -3,7 +3,7 @@ name = "microduck-ticket-assistant"
 version = "0.2.0"
 edition = "2024"
 description = "On-device Microduck (Radxa ZERO 3W) flight ticket voice & vision assistant"
-license = "MIT"
+license = "GPL-3.0-only"
 
 [[bin]]
 name = "ticket-assistant"

@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/jiangdengke/microduck-ticket-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/jiangdengke/microduck-ticket-assistant/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jiangdengke/microduck-ticket-assistant)](https://github.com/jiangdengke/microduck-ticket-assistant/releases)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Target](https://img.shields.io/badge/target-ARM64%20(Radxa%20ZERO%203W)-orange)](.cargo/config.toml)
 
 直接运行在 Microduck 鸭子本机（Radxa ZERO 3W / Debian ARM64）上的 **Rust 原生单二进制**语音 + 视觉机票识别助手，与官方固件栈（`robotd` / `mediad` / `padd` / `tofd`）保持统一，开机自启、零 `.venv`、脱离电脑即可工作：
@@ -289,3 +290,13 @@ cargo test
 # 可选：联网验证 Edge-TTS 实时合成 + Symphonia MP3 解码
 cargo test --test pipeline_integration test_live_edge_tts_and_symphonia_decode -- --ignored
 ```
+
+---
+
+## 开源协议
+
+本项目基于 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源。
+
+仓库内嵌的第三方 ONNX 模型权重保留其上游宽松协议（均与 GPL-3.0 兼容）：
+- `assets/silero_vad.onnx`：[Silero VAD](https://github.com/snakers4/silero-vad)（MIT License）
+- `assets/face_detection_yunet_2023mar.onnx`：[OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo)（MIT License）

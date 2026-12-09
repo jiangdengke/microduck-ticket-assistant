@@ -65,7 +65,7 @@ jobs:
           mkdir -p "dist/${PKG_NAME}/assets"
           cp target/aarch64-unknown-linux-gnu/release/ticket-assistant "dist/${PKG_NAME}/"
           chmod +x "dist/${PKG_NAME}/ticket-assistant"
-          cp config.example.json .env.example ticket-assistant.service README.md "dist/${PKG_NAME}/"
+          cp config.example.json .env.example ticket-assistant.service README.md LICENSE "dist/${PKG_NAME}/"
           cp assets/lounge_distances.json "dist/${PKG_NAME}/assets/"
           file "dist/${PKG_NAME}/ticket-assistant" | grep -q "ARM aarch64"
           tar -czf "dist/${PKG_NAME}.tar.gz" -C dist "${PKG_NAME}"
@@ -98,7 +98,7 @@ jobs:
           - GitHub Actions CD：云端干净环境交叉编译 \`aarch64-unknown-linux-gnu.2.31\` 产物并校验 ELF 架构
 
           ## 产物
-          - \`ticket-assistant-${TAG}-linux-aarch64.tar.gz\`（Radxa ZERO 3W / ARM64 原生单二进制 + 配置模板 + systemd 服务单元 + V17 测距表）
+          - \`ticket-assistant-${TAG}-linux-aarch64.tar.gz\`（Radxa ZERO 3W / ARM64 原生单二进制 + 配置模板 + systemd 服务单元 + V17 测距表 + GPL-3.0 协议）
           - \`SHA256SUMS.txt\`（SHA-256 校验文件）
           EOF
           cat dist/RELEASE_NOTES.md
