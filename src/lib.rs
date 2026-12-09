@@ -6,5 +6,6 @@ pub mod config;
 pub mod hardware;
 pub mod lounge;
 pub mod pipeline;
+pub mod robot;
 pub mod server;
 pub mod tts;

@@ -50,7 +50,12 @@ impl JsonHttpPoster for ReqwestJsonPoster {
         payload: &Value,
         timeout: Duration,
     ) -> Result<Value, TicketRecognitionError> {
-        let mut req = self.client.post(url).timeout(timeout).json(payload);
+        let mut req = self
+            .client
+            .post(url)
+            .header("User-Agent", "microduck-ticket-assistant/0.2")
+            .timeout(timeout)
+            .json(payload);
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -378,11 +383,38 @@ impl AliyunAgentTicketRecognizer {
         Ok(parse_agent_output(&text, "aliyun_bailian_app", response))
     }
 
+    fn vl_api_key(&self) -> &str {
+        if !self.config.vl_api_key.trim().is_empty() {
+            self.config.vl_api_key.trim()
+        } else {
+            self.config.api_key.trim()
+        }
+    }
+
+    fn vl_auth_headers(&self) -> Vec<(String, String)> {
+        let mut headers = vec![
+            (
+                "Authorization".into(),
+                format!("Bearer {}", self.vl_api_key()),
+            ),
+            ("Content-Type".into(), "application/json".into()),
+        ];
+        if self.config.vl_endpoint.contains("dashscope.aliyuncs.com")
+            && !self.config.workspace_id.trim().is_empty()
+        {
+            headers.push((
+                "X-DashScope-WorkSpace".into(),
+                self.config.workspace_id.trim().to_owned(),
+            ));
+        }
+        headers
+    }
+
     async fn call_qwen_vl(
         &self,
         request: &TicketRecognitionRequest,
     ) -> Result<TicketRecognitionResult, TicketRecognitionError> {
-        let headers = self.auth_headers();
+        let headers = self.vl_auth_headers();
         let images = self.select_image_data_urls(request);
         let mut content: Vec<Value> = images
             .iter()
@@ -395,7 +427,8 @@ impl AliyunAgentTicketRecognizer {
         };
         content.push(json!({ "type": "text", "text": prompt_text }));
 
-        let payload = json!({
+        let is_dashscope = self.config.vl_endpoint.contains("dashscope.aliyuncs.com");
+        let mut payload = json!({
             "model": self.config.vl_model,
             "messages": [
                 { "role": "system", "content": self.config.system_prompt },
@@ -403,8 +436,11 @@ impl AliyunAgentTicketRecognizer {
             ],
             "temperature": 0.1
         });
+        if !is_dashscope {
+            payload["thinking"] = json!({ "type": "disabled" });
+        }
         info!(
-            "调用阿里云百炼视觉模型: model={}, images={}",
+            "调用视觉识别模型: model={}, images={}",
             self.config.vl_model,
             images.len()
         );
@@ -424,12 +460,12 @@ impl AliyunAgentTicketRecognizer {
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_str())
-            .ok_or_else(|| TicketRecognitionError::Failed("百炼视觉模型返回格式异常".into()))?
+            .ok_or_else(|| TicketRecognitionError::Failed("视觉识别模型返回格式异常".into()))?
             .trim()
             .to_owned();
 
-        info!("阿里云百炼视觉模型返回成功: len={}", text.len());
-        let provider = format!("aliyun_vl:{}", self.config.vl_model);
+        info!("视觉识别模型返回成功: model={}, len={}", self.config.vl_model, text.len());
+        let provider = format!("vision_vl:{}", self.config.vl_model);
         Ok(parse_agent_output(&text, &provider, response))
     }
 
@@ -502,8 +538,8 @@ impl TicketRecognizer for AliyunAgentTicketRecognizer {
                     "placeholder".into()
                 }
             }
-            "aliyun_vl" | "qwen_vl" => {
-                if !self.config.api_key.is_empty() {
+            "aliyun_vl" | "qwen_vl" | "vision_vl" => {
+                if !self.vl_api_key().is_empty() {
                     "aliyun_vl".into()
                 } else {
                     "placeholder".into()
@@ -512,7 +548,7 @@ impl TicketRecognizer for AliyunAgentTicketRecognizer {
             _ => {
                 if !self.config.api_key.is_empty() && !self.config.app_id.is_empty() {
                     "aliyun_app".into()
-                } else if !self.config.api_key.is_empty() {
+                } else if !self.vl_api_key().is_empty() {
                     "aliyun_vl".into()
                 } else {
                     "placeholder".into()
@@ -686,5 +722,25 @@ mod tests {
             res.resolved_speech_text(),
             "航班 MU5101，请前往 T2 航站楼 A12 登机口 登机。"
         );
+
+        // Custom OpenAI-compatible vision gateway (e.g. cn:deepseek-v4.1-flash)
+        let custom_cfg = AgentConfig {
+            vl_api_key: "sk-custom-vl".into(),
+            vl_endpoint: "https://example.com/v1/chat/completions".into(),
+            vl_model: "cn:deepseek-v4.1-flash".into(),
+            workspace_id: "ws-ignored".into(),
+            ..Default::default()
+        };
+        let custom_rec = AliyunAgentTicketRecognizer::with_poster(custom_cfg, poster.clone());
+        assert_eq!(custom_rec.active_mode(), "aliyun_vl");
+        let _ = custom_rec
+            .recognize(&TicketRecognitionRequest::new(vec![dummy_frame()]))
+            .await
+            .unwrap();
+        let (curl, cheaders, cpayload) = poster.captured.lock().unwrap().clone().unwrap();
+        assert_eq!(curl, "https://example.com/v1/chat/completions");
+        assert!(cheaders.iter().any(|(k, v)| k == "Authorization" && v == "Bearer sk-custom-vl"));
+        assert!(!cheaders.iter().any(|(k, _)| k == "X-DashScope-WorkSpace"));
+        assert_eq!(cpayload["thinking"]["type"], "disabled");
     }
 }

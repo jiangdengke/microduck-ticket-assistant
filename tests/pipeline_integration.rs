@@ -24,6 +24,8 @@ use microduck_ticket_assistant::hardware::{
 use microduck_ticket_assistant::hardware::microphone::SpeechCallback;
 use microduck_ticket_assistant::lounge::LoungeDistanceCatalog;
 use microduck_ticket_assistant::pipeline::TicketAssistantPipeline;
+use microduck_ticket_assistant::robot::router::{ActionRouter, RouteDecision, RouterError};
+use microduck_ticket_assistant::robot::{RobotActionGate, RobotCatalog, RobotError, RobotRpc};
 use microduck_ticket_assistant::server::ControlHTTPServer;
 use microduck_ticket_assistant::tts::{AudioFormat, TTSAudio, TTSEngine, TTSError, build_tts_engine};
 
@@ -642,4 +644,473 @@ async fn test_live_edge_tts_and_symphonia_decode() {
     assert_eq!(rate, 24000);
     assert_eq!(ch, 1);
     assert!(pcm.len() > 40000, "unexpectedly small pcm: {}", pcm.len());
+}
+
+struct MockRobotRpc {
+    ready: AtomicBool,
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl MockRobotRpc {
+    fn new(ready: bool) -> Self {
+        Self {
+            ready: AtomicBool::new(ready),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl RobotRpc for MockRobotRpc {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RobotError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.to_owned(), params.clone()));
+        let ready = self.ready.load(Ordering::Relaxed);
+        match method {
+            "robot.skills" => Ok(json!({
+                "built_in": ["ground_pick", "sit_toggle"],
+                "skills": [
+                    {"name": "roulade", "duration": 3.0, "unwind_s": 0.0},
+                    {"name": "kick_left", "duration": 0.5, "unwind_s": 0.0}
+                ],
+                "expressions": [
+                    {"name": "yes", "label": "点头", "meaning": "肯定", "skill": "emotion_yes", "silent_skill": "emotion_silent_yes", "silent": false, "seconds": 1.2, "stays_seated": false},
+                    {"name": "no", "label": "摇头", "meaning": "否认", "skill": "emotion_no", "silent_skill": "emotion_silent_no", "silent": false, "seconds": 1.5, "stays_seated": false}
+                ],
+                "head_limits": {
+                    "kind": "model_reference",
+                    "unit": "rad",
+                    "axes": {
+                        "neck_pitch": {"min": -1.57, "max": 1.04},
+                        "head_pitch": {"min": -1.57, "max": 1.57},
+                        "head_yaw": {"min": -2.96, "max": 2.96},
+                        "head_roll": {"min": -0.43, "max": 0.43}
+                    }
+                }
+            })),
+            "robot.busStatus" => Ok(json!({
+                "fresh_sample": true,
+                "mode": "motion",
+                "phase": "control",
+                "homed": ready,
+                "policy_enabled": ready,
+                "torque_off_pending": false,
+                "active_model": "walk",
+                "native": {
+                    "torque_state_confirmed": ready,
+                    "imu_ready": true
+                }
+            })),
+            "robot.policies" => Ok(json!({ "sitting": false })),
+            "robot.health" => Ok(json!({ "battery": {"percent": 82.0}, "cpu_temp_c": 51.5 })),
+            "robot.do" => {
+                let skill = params.get("skill").and_then(|v| v.as_str()).unwrap_or("");
+                if skill == "emotion_status" {
+                    Ok(json!({ "request_id": 11, "phase": "completed" }))
+                } else if skill.starts_with("emotion_") {
+                    Ok(json!({ "accepted": true, "request_id": 11 }))
+                } else {
+                    Ok(json!({ "accepted": true }))
+                }
+            }
+            _ => Ok(json!({ "accepted": true })),
+        }
+    }
+}
+
+struct FakeActionRouter {
+    seen: Mutex<Vec<String>>,
+}
+
+impl FakeActionRouter {
+    fn new() -> Self {
+        Self {
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ActionRouter for FakeActionRouter {
+    fn model_name(&self) -> &str {
+        "fake-qwen-flash"
+    }
+    async fn route(
+        &self,
+        transcript: &str,
+        _catalog: &RobotCatalog,
+        _head_rad: f64,
+    ) -> Result<RouteDecision, RouterError> {
+        self.seen.lock().unwrap().push(transcript.to_owned());
+        if transcript.contains("往前走") {
+            Ok(RouteDecision::RobotAction {
+                tool: "walk_short".into(),
+                arguments: json!({"vx": 0.15, "vy": 0.0, "vyaw": 0.0, "seconds": 0.12}),
+                latency_ms: 42,
+            })
+        } else if transcript.contains("点个头") {
+            Ok(RouteDecision::RobotAction {
+                tool: "express_emotion".into(),
+                arguments: json!({"emotion": "yes"}),
+                latency_ms: 35,
+            })
+        } else {
+            Ok(RouteDecision::StaySilent { latency_ms: 20 })
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_voice_llm_robot_actions_echo_suppression_safety_and_http() {
+    let mut cfg = AppConfig {
+        announce_before_scan: false,
+        voice_ack_cue_enabled: false,
+        trigger_cooldown_s: 0.0,
+        ..Default::default()
+    };
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.tts.provider = "mock".into();
+    cfg.asr.keyword_required = true;
+    cfg.robot.enabled = true;
+    cfg.robot.padd_lease_enabled = false;
+    cfg.robot.speak_on_denied = true;
+
+    let mic = Arc::new(FakeMic::new());
+    let cam = Arc::new(FakeCamera::new());
+    let spk = Arc::new(FakeSpeaker::new());
+    let rec = Arc::new(CustomRecognizer {
+        gate: "414".into(),
+        flight: "CA1502".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let asr = Arc::new(FakeASR {
+        texts: Mutex::new(VecDeque::from([
+            "今天天气不错".into(),
+            "小鸭，往前走两步".into(),
+            "小鸭，点个头".into(),
+            "小鸭，点个头".into(),
+            "小鸭，帮我查一下机票".into(),
+        ])),
+    });
+    let tts = build_tts_engine(cfg.tts.clone()).unwrap();
+    let rpc = Arc::new(MockRobotRpc::new(true));
+    let gate = Arc::new(RobotActionGate::with_rpc(cfg.robot.clone(), rpc.clone()));
+    let router = Arc::new(FakeActionRouter::new());
+
+    let pipeline = TicketAssistantPipeline::with_robot_components(
+        cfg.clone(),
+        mic.clone(),
+        cam.clone(),
+        spk.clone(),
+        rec.clone(),
+        Some(asr),
+        tts,
+        Some(gate),
+        Some(router.clone()),
+    );
+    pipeline.start(true).await.unwrap();
+
+    let seg = SpeechSegment {
+        pcm16: vec![0, 0],
+        wav_bytes: b"RIFFwav".to_vec(),
+        sample_rate: 16000,
+        channels: 1,
+        duration_s: 1.0,
+        peak_dbfs: -20.0,
+        rms_dbfs: -25.0,
+        captured_at: 1.0,
+    };
+
+    // 1) Irrelevant chatter -> StaySilent: no camera, no robot motion, no speech
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(cam.captures.load(Ordering::Relaxed), 0);
+    assert_eq!(spk.played.lock().unwrap().len(), 0);
+
+    // 2) "小鸭，往前走两步" -> does NOT hijack into ticket scan, runs walk_short & ends with zero stop
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(cam.captures.load(Ordering::Relaxed), 0);
+    {
+        let calls = rpc.calls.lock().unwrap();
+        let last_move = calls
+            .iter()
+            .rev()
+            .find(|(m, _)| m == "robot.move")
+            .expect("expected robot.move calls");
+        assert_eq!(last_move.1, json!({"vx": 0.0, "vy": 0.0, "vyaw": 0.0}));
+    }
+
+    // 3) "小鸭，点个头" (audible expression) -> must wrap with microphone begin_suppress/end_suppress
+    let suppress_before = mic.suppress_events.lock().unwrap().len();
+    pipeline.handle_voice_segment(seg.clone()).await;
+    let suppress_after = mic.suppress_events.lock().unwrap().clone();
+    assert_eq!(
+        &suppress_after[suppress_before..],
+        &["begin", "end"],
+        "audible express_emotion must suppress microphone"
+    );
+
+    // 4) Unhomed safety gate: "小鸭，点个头" must be DENIED, speak polite hint, NEVER call robot.init
+    rpc.ready.store(false, Ordering::Relaxed);
+    let spk_before = spk.played.lock().unwrap().len();
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(
+        spk.played.lock().unwrap().len(),
+        spk_before + 1,
+        "denied voice action should speak polite reminder"
+    );
+    assert!(
+        !rpc.calls.lock().unwrap().iter().any(|(m, _)| m == "robot.init"),
+        "AI must never auto-call robot.init"
+    );
+
+    // 5) "小鸭，帮我查一下机票" -> hits fast-path ticket keyword WITHOUT calling LLM router
+    let router_calls_before = router.seen.lock().unwrap().len();
+    pipeline.handle_voice_segment(seg).await;
+    assert_eq!(
+        router.seen.lock().unwrap().len(),
+        router_calls_before,
+        "explicit ticket keyword must bypass LLM router on 0ms fast path"
+    );
+    assert_eq!(pipeline.status()["run_count"], 1);
+
+    // 6) HTTP endpoints: GET /robot/status and POST /robot/voice-route (dry-run execute: false)
+    let mut server = ControlHTTPServer::start(&cfg.server, pipeline.clone())
+        .await
+        .unwrap();
+    let addr = server.bound_address();
+    let base = format!("http://{}:{}", addr.ip(), addr.port());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let status: Value = client
+        .get(format!("{base}/robot/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["readiness"]["connected"], true);
+    assert_eq!(status["readiness"]["motion_ready"], false);
+    assert_eq!(status["catalog"]["expressions"].as_array().unwrap().len(), 2);
+
+    let route_dry: Value = client
+        .post(format!("{base}/robot/voice-route"))
+        .json(&json!({"text": "往前走两步", "execute": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(route_dry["ok"], true);
+    assert_eq!(route_dry["decision"], "robot_action");
+    assert_eq!(route_dry["tool"], "walk_short");
+    assert_eq!(route_dry["executed"], false);
+
+    // Execute when unhomed -> returns 409 Conflict cleanly
+    let route_exec = client
+        .post(format!("{base}/robot/voice-route"))
+        .json(&json!({"text": "点个头", "execute": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(route_exec.status(), reqwest::StatusCode::CONFLICT);
+    let route_exec_json: Value = route_exec.json().await.unwrap();
+    assert_eq!(route_exec_json["ok"], false);
+    assert!(route_exec_json["error"].as_str().unwrap().contains("尚未回 HOME"));
+
+    server.stop().await;
+    pipeline.stop().await;
+}
+
+#[tokio::test]
+async fn test_voice_enable_double_guard_and_instant_relax() {
+    struct StatefulPowerRpc {
+        homed: AtomicBool,
+        policy: AtomicBool,
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl RobotRpc for StatefulPowerRpc {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, RobotError> {
+            self.calls.lock().unwrap().push(method.to_owned());
+            match method {
+                "robot.skills" => Ok(json!({
+                    "built_in": ["sit_toggle"],
+                    "skills": [],
+                    "expressions": [
+                        {"name": "yes", "label": "点头", "meaning": "肯定", "skill": "emotion_yes", "silent_skill": "emotion_silent_yes", "silent": false, "seconds": 1.0}
+                    ],
+                    "head_limits": {"axes": {}}
+                })),
+                "robot.init" => {
+                    self.homed.store(true, Ordering::SeqCst);
+                    Ok(json!({ "accepted": true }))
+                }
+                "robot.enable" => {
+                    let on = params.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                    self.policy.store(on, Ordering::SeqCst);
+                    Ok(json!({ "accepted": true }))
+                }
+                "robot.relax" => {
+                    self.homed.store(false, Ordering::SeqCst);
+                    self.policy.store(false, Ordering::SeqCst);
+                    Ok(json!({ "accepted": true }))
+                }
+                "robot.busStatus" => {
+                    let h = self.homed.load(Ordering::SeqCst);
+                    let p = self.policy.load(Ordering::SeqCst);
+                    Ok(json!({
+                        "fresh_sample": true,
+                        "mode": "motion",
+                        "phase": "control",
+                        "homed": h,
+                        "policy_enabled": p,
+                        "torque_off_pending": false,
+                        "active_model": if p { Value::String("walk".into()) } else { Value::Null },
+                        "native": {"torque_state_confirmed": h, "imu_ready": true}
+                    }))
+                }
+                "robot.policies" => Ok(json!({"sitting": false})),
+                "robot.health" => Ok(json!({"battery": {"percent": 70.0}, "cpu_temp_c": 50.0})),
+                "robot.do" => {
+                    let skill = params.get("skill").and_then(|v| v.as_str()).unwrap_or("");
+                    if skill == "emotion_status" {
+                        Ok(json!({"request_id": 5, "phase": "completed"}))
+                    } else {
+                        Ok(json!({"accepted": true, "request_id": 5}))
+                    }
+                }
+                _ => Ok(json!({"accepted": true})),
+            }
+        }
+    }
+
+    struct HallucinatingEnableRouter {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl ActionRouter for HallucinatingEnableRouter {
+        fn model_name(&self) -> &str {
+            "hallucinating-test"
+        }
+        async fn route(
+            &self,
+            transcript: &str,
+            _catalog: &RobotCatalog,
+            _head_rad: f64,
+        ) -> Result<RouteDecision, RouterError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if transcript.contains("点个头") {
+                Ok(RouteDecision::RobotAction {
+                    tool: "express_emotion".into(),
+                    arguments: json!({"emotion": "yes"}),
+                    latency_ms: 10,
+                })
+            } else {
+                // Intentionally always proposes enable_robot to verify Rust double-guard!
+                Ok(RouteDecision::RobotAction {
+                    tool: "enable_robot".into(),
+                    arguments: json!({}),
+                    latency_ms: 10,
+                })
+            }
+        }
+    }
+
+    let mut cfg = AppConfig {
+        announce_before_scan: false,
+        voice_ack_cue_enabled: false,
+        trigger_cooldown_s: 0.0,
+        ..Default::default()
+    };
+    cfg.tts.provider = "mock".into();
+    cfg.asr.keyword_required = true;
+    cfg.robot.enabled = true;
+    cfg.robot.padd_lease_enabled = false;
+    cfg.robot.allow_voice_enable = true;
+
+    let mic = Arc::new(FakeMic::new());
+    let cam = Arc::new(FakeCamera::new());
+    let spk = Arc::new(FakeSpeaker::new());
+    let rec = Arc::new(CustomRecognizer {
+        gate: "414".into(),
+        flight: "CA1502".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let asr = Arc::new(FakeASR {
+        texts: Mutex::new(VecDeque::from([
+            "今天真开心".into(),
+            "它现在还没有使能".into(),
+            "小鸭使能".into(),
+            "小鸭，点个头".into(),
+            "小鸭卸力".into(),
+        ])),
+    });
+    let tts = build_tts_engine(cfg.tts.clone()).unwrap();
+    let rpc = Arc::new(StatefulPowerRpc {
+        homed: AtomicBool::new(false),
+        policy: AtomicBool::new(false),
+        calls: Mutex::new(Vec::new()),
+    });
+    let gate = Arc::new(RobotActionGate::with_rpc(cfg.robot.clone(), rpc.clone()));
+    let router = Arc::new(HallucinatingEnableRouter {
+        calls: AtomicUsize::new(0),
+    });
+
+    let pipeline = TicketAssistantPipeline::with_robot_components(
+        cfg,
+        mic,
+        cam,
+        spk.clone(),
+        rec,
+        Some(asr),
+        tts,
+        Some(gate.clone()),
+        Some(router.clone()),
+    );
+    pipeline.start(true).await.unwrap();
+
+    let seg = SpeechSegment {
+        pcm16: vec![0, 0],
+        wav_bytes: b"RIFFwav".to_vec(),
+        sample_rate: 16000,
+        channels: 1,
+        duration_s: 1.0,
+        peak_dbfs: -20.0,
+        rms_dbfs: -25.0,
+        captured_at: 1.0,
+    };
+
+    // 1) Even if LLM hallucinates `enable_robot` on chatter or a question, Rust hard-blocks it!
+    pipeline.handle_voice_segment(seg.clone()).await;
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert!(!rpc.homed.load(Ordering::SeqCst));
+    assert!(!rpc.policy.load(Ordering::SeqCst));
+    assert_eq!(spk.played.lock().unwrap().len(), 0);
+
+    // 2) Explicit "小鸭使能" passes double guard -> speaks safety warning + runs init & enable + confirms
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert!(gate.readiness().await.motion_ready);
+    assert_eq!(spk.played.lock().unwrap().len(), 2); // warning + ready confirmation
+
+    // 3) Now "小鸭，点个头" works smoothly!
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert!(rpc.calls.lock().unwrap().iter().any(|m| m == "robot.do"));
+
+    // 4) Instant emergency "小鸭卸力" bypasses LLM (0ms fast-path) and cuts torque immediately!
+    let router_before = router.calls.load(Ordering::SeqCst);
+    pipeline.handle_voice_segment(seg).await;
+    assert_eq!(
+        router.calls.load(Ordering::SeqCst),
+        router_before,
+        "instant relax must bypass LLM"
+    );
+    assert!(!gate.readiness().await.motion_ready);
+
+    pipeline.stop().await;
 }

@@ -39,6 +39,8 @@
     "api_key": "",
     "app_id": "",
     "workspace_id": "",
+    "vl_api_key": "",
+    "vl_endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
     "vl_model": "qwen3-vl-plus",
     "max_images": 1,
     "demo_mode": false
@@ -76,6 +78,22 @@
     "current_lounge": "V17",
     "data_path": "",
     "walk_speed_m_per_min": 75.0
+  },
+  "robot": {
+    "enabled": true,
+    "socket_path": "/run/robotd.sock",
+    "padd_input_dir": "/run/padd/ai-input",
+    "padd_settings_path": "/run/padd/input-settings.json",
+    "padd_lease_enabled": true,
+    "mute_expressions": false,
+    "speak_on_denied": true,
+    "allow_voice_enable": true,
+    "enable_warning_text": "收到，即将上力归位，请注意安全。",
+    "router_api_key": "",
+    "router_model": "qwen-flash",
+    "router_endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+    "router_timeout_s": 15.0,
+    "head_rad": 2.5
   },
   "server": {
     "enabled": true,

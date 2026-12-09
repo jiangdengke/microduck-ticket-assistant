@@ -25,6 +25,10 @@ use crate::hardware::{
     SpeakerBackend, SpeakerPlayer, SpeechSegment, build_soft_ack_tone_pcm16,
 };
 use crate::lounge::{LoungeDistanceCatalog, extract_gate_from_text};
+use crate::robot::{
+    ActionExecutionRecord, ActionRouter, BailianActionRouter, RobotActionGate, RobotError,
+    RouteDecision, match_instant_relax_phrase, match_voice_enable_phrase,
+};
 use crate::tts::{AudioFormat, TTSAudio, TTSEngine, build_tts_engine};
 
 #[derive(Debug, Error)]
@@ -72,6 +76,35 @@ struct PipelineState {
     last_transcript: String,
     last_keyword: String,
     last_transcript_at: f64,
+    last_action: Option<ActionExecutionRecord>,
+    last_action_at: f64,
+}
+
+fn is_generic_wake_keyword(kw: &str) -> bool {
+    matches!(kw.trim(), "小鸭" | "识别")
+}
+
+fn format_denied_speech(reason: &str, allow_voice_enable: bool) -> &'static str {
+    if reason.contains("尚未回 HOME")
+        || reason.contains("舵机力矩")
+        || reason.contains("运动策略")
+        || reason.contains("控制阶段")
+        || reason.contains("运动模式")
+    {
+        if allow_voice_enable {
+            "我还没有启动，请放平后说小鸭开机或小鸭使能。"
+        } else {
+            "我还没有站稳，请先帮我回 HOME 后再做动作。"
+        }
+    } else if reason.contains("实体手柄") || reason.contains("租约") {
+        "手柄正在占用中，暂时不能执行这个动作。"
+    } else if reason.contains("未连接") || reason.contains("无法连接") {
+        "动作服务暂未连接，请稍后再试。"
+    } else if reason.contains("已有动作") || reason.contains("正在执行") {
+        "我正在做上一个动作，请稍等一下。"
+    } else {
+        "这个动作暂时无法执行。"
+    }
 }
 
 fn unix_now_f64() -> f64 {
@@ -90,6 +123,8 @@ pub struct TicketAssistantPipeline {
     pub asr: Option<Arc<dyn ASREngine>>,
     pub tts: Arc<dyn TTSEngine>,
     pub lounge_catalog: Option<LoungeDistanceCatalog>,
+    pub robot_gate: Option<Arc<RobotActionGate>>,
+    pub action_router: Option<Arc<dyn ActionRouter>>,
 
     state: StdMutex<PipelineState>,
     busy_lock: Mutex<()>,
@@ -117,8 +152,40 @@ impl TicketAssistantPipeline {
         let tts = build_tts_engine(config.tts.clone())
             .map_err(|e| PipelineError::Failed(e.to_string()))?;
 
-        Ok(Self::with_components(
-            config, microphone, camera, speaker, recognizer, asr, tts,
+        let (robot_gate, action_router) = if config.robot.enabled {
+            let gate = Arc::new(RobotActionGate::new(config.robot.clone()));
+            let api_key = if !config.robot.router_api_key.trim().is_empty() {
+                config.robot.router_api_key.clone()
+            } else if !config.agent.api_key.trim().is_empty() {
+                config.agent.api_key.clone()
+            } else {
+                config.asr.api_key.clone()
+            };
+            let router: Option<Arc<dyn ActionRouter>> = if !api_key.trim().is_empty() {
+                Some(Arc::new(BailianActionRouter::new(
+                    config.robot.clone(),
+                    api_key,
+                    config.agent.workspace_id.clone(),
+                )))
+            } else {
+                warn!("已启用机器人动作模块但未配置动作路由 API Key，语音大模型动作路由不可用（仅保留 HTTP 手动动作接口）");
+                None
+            };
+            (Some(gate), router)
+        } else {
+            (None, None)
+        };
+
+        Ok(Self::with_robot_components(
+            config,
+            microphone,
+            camera,
+            speaker,
+            recognizer,
+            asr,
+            tts,
+            robot_gate,
+            action_router,
         ))
     }
 
@@ -130,6 +197,23 @@ impl TicketAssistantPipeline {
         recognizer: Arc<dyn TicketRecognizer>,
         asr: Option<Arc<dyn ASREngine>>,
         tts: Arc<dyn TTSEngine>,
+    ) -> Arc<Self> {
+        Self::with_robot_components(
+            config, microphone, camera, speaker, recognizer, asr, tts, None, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_robot_components(
+        config: AppConfig,
+        microphone: Arc<dyn MicrophoneProvider>,
+        camera: Arc<dyn CameraProvider>,
+        speaker: Arc<dyn SpeakerBackend>,
+        recognizer: Arc<dyn TicketRecognizer>,
+        asr: Option<Arc<dyn ASREngine>>,
+        tts: Arc<dyn TTSEngine>,
+        robot_gate: Option<Arc<RobotActionGate>>,
+        action_router: Option<Arc<dyn ActionRouter>>,
     ) -> Arc<Self> {
         let lounge_catalog = if config.lounge.enabled {
             let path = if config.lounge.data_path.trim().is_empty() {
@@ -160,6 +244,8 @@ impl TicketAssistantPipeline {
             asr,
             tts,
             lounge_catalog,
+            robot_gate,
+            action_router,
             state: StdMutex::new(PipelineState {
                 phase: "idle".into(),
                 ..Default::default()
@@ -178,6 +264,12 @@ impl TicketAssistantPipeline {
             return Ok(());
         }
         self.camera.start().await;
+
+        if let Some(gate) = &self.robot_gate
+            && let Err(e) = gate.refresh_catalog().await
+        {
+            warn!("启动时加载 robotd 动作清单失败（稍后会在收到指令时重试）: {e}");
+        }
 
         let weak = Arc::downgrade(self);
         let rt = tokio::runtime::Handle::current();
@@ -230,7 +322,17 @@ impl TicketAssistantPipeline {
     }
 
     pub fn status(&self) -> Value {
-        let (phase, last_error, last_run, run_count, last_transcript, last_keyword, last_ts) = {
+        let (
+            phase,
+            last_error,
+            last_run,
+            run_count,
+            last_transcript,
+            last_keyword,
+            last_ts,
+            last_action,
+            last_action_at,
+        ) = {
             let s = self.state.lock().unwrap();
             (
                 s.phase.clone(),
@@ -240,6 +342,8 @@ impl TicketAssistantPipeline {
                 s.last_transcript.clone(),
                 s.last_keyword.clone(),
                 s.last_transcript_at,
+                s.last_action.clone(),
+                s.last_action_at,
             )
         };
         let level = self.microphone.latest_level();
@@ -252,6 +356,35 @@ impl TicketAssistantPipeline {
                 c.gate_count(),
             ),
             None => (false, "disabled".into(), Vec::new(), 0),
+        };
+        let robot_summary = match &self.robot_gate {
+            Some(gate) => {
+                let cat = gate.catalog();
+                json!({
+                    "enabled": true,
+                    "router_enabled": self.action_router.is_some(),
+                    "router_model": self.action_router.as_ref().map(|r| r.model_name()).unwrap_or("disabled"),
+                    "expressions_count": cat.expressions.len(),
+                    "skills_count": cat.skills.len(),
+                    "head_axes_count": cat.head_limits.len(),
+                    "last_action": last_action,
+                    "last_action_at": if last_action_at > 0.0 {
+                        Some((last_action_at * 1000.0).round() / 1000.0)
+                    } else {
+                        None
+                    },
+                })
+            }
+            None => json!({
+                "enabled": false,
+                "router_enabled": false,
+                "router_model": "disabled",
+                "expressions_count": 0,
+                "skills_count": 0,
+                "head_axes_count": 0,
+                "last_action": Value::Null,
+                "last_action_at": Value::Null,
+            }),
         };
 
         json!({
@@ -311,8 +444,356 @@ impl TicketAssistantPipeline {
                 "lounges": lounges,
                 "gate_count": gate_count,
             },
+            "robot": robot_summary,
             "config": self.config.redacted(),
         })
+    }
+
+    pub async fn robot_status(&self) -> Value {
+        let Some(gate) = &self.robot_gate else {
+            return json!({
+                "enabled": false,
+                "connected": false,
+                "motion_ready": false,
+                "error": "机器人动作模块未启用"
+            });
+        };
+        if gate.catalog().is_empty() {
+            let _ = gate.refresh_catalog().await;
+        }
+        let readiness = gate.readiness().await;
+        let catalog = gate.catalog();
+        let (last_action, last_action_at) = {
+            let s = self.state.lock().unwrap();
+            (s.last_action.clone(), s.last_action_at)
+        };
+        json!({
+            "enabled": true,
+            "router_enabled": self.action_router.is_some(),
+            "router_model": self.action_router.as_ref().map(|r| r.model_name()).unwrap_or("disabled"),
+            "head_rad": gate.head_rad(),
+            "readiness": readiness,
+            "catalog": catalog,
+            "last_action": last_action,
+            "last_action_at": if last_action_at > 0.0 {
+                Some((last_action_at * 1000.0).round() / 1000.0)
+            } else {
+                None
+            },
+        })
+    }
+
+    pub async fn execute_robot_tool(
+        &self,
+        tool: &str,
+        args: &Value,
+    ) -> Result<ActionExecutionRecord, RobotError> {
+        let Some(gate) = &self.robot_gate else {
+            return Err(RobotError::Transport("机器人动作模块未启用".into()));
+        };
+        let _busy = self
+            .busy_lock
+            .try_lock()
+            .map_err(|_| RobotError::Denied("当前正在执行机票识别或其他动作，请稍后再试".into()))?;
+
+        let prev_phase = self.get_phase();
+        self.set_phase("acting");
+        let audible = gate.is_tool_audible(tool, args);
+        if audible {
+            self.microphone.begin_suppress();
+        }
+        let res = gate.execute_tool(tool, args).await;
+        if audible {
+            self.microphone.end_suppress(None);
+        }
+
+        let record_for_state = match &res {
+            Ok(rec) => rec.clone(),
+            Err(e) => ActionExecutionRecord {
+                tool: tool.to_owned(),
+                arguments: args.clone(),
+                accepted: false,
+                status: "denied".into(),
+                message: e.to_string(),
+                audible,
+            },
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            s.last_action = Some(record_for_state);
+            s.last_action_at = unix_now_f64();
+            if let Err(ref e) = res {
+                s.last_error = e.to_string();
+            }
+        }
+        let next_phase = if self.microphone.is_running() {
+            "listening".into()
+        } else if prev_phase != "acting" {
+            prev_phase
+        } else {
+            "idle".into()
+        };
+        self.set_phase(&next_phase);
+        res
+    }
+
+    pub async fn route_voice_text(
+        self: &Arc<Self>,
+        text: &str,
+        execute: bool,
+    ) -> Result<Value, String> {
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            return Err("缺少 text 参数".into());
+        }
+        let Some(gate) = &self.robot_gate else {
+            return Err("机器人动作模块未启用".into());
+        };
+        let Some(router) = &self.action_router else {
+            return Err("百炼大模型动作路由器未启用（缺少 DASHSCOPE_API_KEY）".into());
+        };
+        if gate.catalog().is_empty() {
+            let _ = gate.refresh_catalog().await;
+        }
+        let catalog = gate.catalog();
+        if match_instant_relax_phrase(cleaned) {
+            let mut resp = json!({
+                "ok": true,
+                "text": cleaned,
+                "fast_path": true,
+                "decision": "robot_action",
+                "tool": "relax_robot",
+                "arguments": {},
+                "executed": false,
+            });
+            if execute {
+                match self.relax_robot_motion().await {
+                    Ok(rec) => {
+                        resp["executed"] = json!(true);
+                        resp["execution"] = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                    }
+                    Err(e) => {
+                        resp["ok"] = json!(false);
+                        resp["error"] = json!(e.to_string());
+                    }
+                }
+            }
+            return Ok(resp);
+        }
+
+        let fast_keywords: Vec<String> = self
+            .config
+            .asr
+            .keywords
+            .iter()
+            .filter(|kw| !is_generic_wake_keyword(kw))
+            .cloned()
+            .collect();
+        if let Some(kw) = match_keywords(cleaned, &fast_keywords) {
+            let mut resp = json!({
+                "ok": true,
+                "text": cleaned,
+                "fast_path": true,
+                "matched_keyword": kw,
+                "decision": "scan_ticket",
+                "executed": false,
+            });
+            if execute {
+                match self
+                    .trigger_ticket_scan(
+                        &format!("http_voice_route:{kw}"),
+                        None,
+                        Some(format!(
+                            "用户语音指令：「{cleaned}」。请从相机画面中提取机票或登机牌信息并简短中文播报。"
+                        )),
+                        false,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(rec) => {
+                        resp["executed"] = json!(true);
+                        resp["run"] = rec.to_json();
+                    }
+                    Err(e) => {
+                        resp["ok"] = json!(false);
+                        resp["error"] = json!(e.to_string());
+                    }
+                }
+            }
+            return Ok(resp);
+        }
+
+        let decision = router
+            .route(cleaned, &catalog, gate.head_rad())
+            .await
+            .map_err(|e| e.to_string())?;
+        match decision {
+            RouteDecision::StaySilent { latency_ms } => Ok(json!({
+                "ok": true,
+                "text": cleaned,
+                "fast_path": false,
+                "router_model": router.model_name(),
+                "latency_ms": latency_ms,
+                "decision": "stay_silent",
+                "executed": false,
+            })),
+            RouteDecision::ScanTicket { user_prompt } => {
+                let mut resp = json!({
+                    "ok": true,
+                    "text": cleaned,
+                    "fast_path": false,
+                    "router_model": router.model_name(),
+                    "decision": "scan_ticket",
+                    "executed": false,
+                });
+                if execute {
+                    match self
+                        .trigger_ticket_scan("http_voice_route:llm", None, Some(user_prompt), false, None)
+                        .await
+                    {
+                        Ok(rec) => {
+                            resp["executed"] = json!(true);
+                            resp["run"] = rec.to_json();
+                        }
+                        Err(e) => {
+                            resp["ok"] = json!(false);
+                            resp["error"] = json!(e.to_string());
+                        }
+                    }
+                }
+                Ok(resp)
+            }
+            RouteDecision::RobotAction {
+                tool,
+                arguments,
+                latency_ms,
+            } => {
+                let mut resp = json!({
+                    "ok": true,
+                    "text": cleaned,
+                    "fast_path": false,
+                    "router_model": router.model_name(),
+                    "latency_ms": latency_ms,
+                    "decision": "robot_action",
+                    "tool": tool,
+                    "arguments": arguments,
+                    "executed": false,
+                });
+                if execute {
+                    let exec_res = match tool.as_str() {
+                        "enable_robot" => {
+                            if !self.config.robot.allow_voice_enable
+                                || !match_voice_enable_phrase(cleaned)
+                            {
+                                Err(RobotError::Denied(
+                                    "语音使能双保险拦截：原话未命中明确使能口令或已关闭语音使能"
+                                        .into(),
+                                ))
+                            } else {
+                                self.enable_robot_motion().await
+                            }
+                        }
+                        "relax_robot" => self.relax_robot_motion().await,
+                        _ => self.execute_robot_tool(&tool, &arguments).await,
+                    };
+                    match exec_res {
+                        Ok(rec) => {
+                            resp["executed"] = json!(true);
+                            resp["execution"] = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                        }
+                        Err(e) => {
+                            resp["ok"] = json!(false);
+                            resp["executed"] = json!(false);
+                            resp["error"] = json!(e.to_string());
+                        }
+                    }
+                }
+                Ok(resp)
+            }
+        }
+    }
+
+    pub async fn operator_relax(&self) -> Result<Value, RobotError> {
+        let Some(gate) = &self.robot_gate else {
+            return Err(RobotError::Transport("机器人动作模块未启用".into()));
+        };
+        gate.operator_relax().await
+    }
+
+    pub async fn operator_home(&self) -> Result<Value, RobotError> {
+        let Some(gate) = &self.robot_gate else {
+            return Err(RobotError::Transport("机器人动作模块未启用".into()));
+        };
+        gate.operator_home().await
+    }
+
+    /// Full two-step gamepad-free enable (`robot.init` + wait `homed` + `robot.enable(on=true)`).
+    pub async fn enable_robot_motion(&self) -> Result<ActionExecutionRecord, RobotError> {
+        let Some(gate) = &self.robot_gate else {
+            return Err(RobotError::Transport("机器人动作模块未启用".into()));
+        };
+        let _busy = self
+            .busy_lock
+            .try_lock()
+            .map_err(|_| RobotError::Denied("当前正在执行其他任务，请稍后再试".into()))?;
+
+        let prev_phase = self.get_phase();
+        self.set_phase("enabling");
+        let res = gate.enable_motion().await;
+        let record = match &res {
+            Ok(rec) => rec.clone(),
+            Err(e) => ActionExecutionRecord {
+                tool: "enable_robot".into(),
+                arguments: json!({}),
+                accepted: false,
+                status: "denied".into(),
+                message: e.to_string(),
+                audible: false,
+            },
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            s.last_action = Some(record);
+            s.last_action_at = unix_now_f64();
+            if let Err(ref e) = res {
+                s.last_error = e.to_string();
+            }
+        }
+        let next_phase = if self.microphone.is_running() {
+            "listening".into()
+        } else if prev_phase != "enabling" {
+            prev_phase
+        } else {
+            "idle".into()
+        };
+        self.set_phase(&next_phase);
+        res
+    }
+
+    /// Immediate emergency torque-off (`robot.relax`), never blocked by `busy_lock`.
+    pub async fn relax_robot_motion(&self) -> Result<ActionExecutionRecord, RobotError> {
+        let Some(gate) = &self.robot_gate else {
+            return Err(RobotError::Transport("机器人动作模块未启用".into()));
+        };
+        let res = gate.relax_motion().await;
+        let record = match &res {
+            Ok(rec) => rec.clone(),
+            Err(e) => ActionExecutionRecord {
+                tool: "relax_robot".into(),
+                arguments: json!({}),
+                accepted: false,
+                status: "denied".into(),
+                message: e.to_string(),
+                audible: false,
+            },
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            s.last_action = Some(record);
+            s.last_action_at = unix_now_f64();
+        }
+        res
     }
 
     pub async fn speak_text(&self, text: &str) -> Result<(), PipelineError> {
@@ -629,14 +1110,188 @@ impl TicketAssistantPipeline {
                 }
             };
             let transcript = asr_res.text.trim().to_owned();
-            let matched = match_keywords(&transcript, &self.config.asr.keywords).map(str::to_owned);
+            // 0ms emergency relax fast-path before LLM or ticket routing
+            if self.robot_gate.is_some() && match_instant_relax_phrase(&transcript) {
+                info!(
+                    "语音命中即时卸力口令 ({}ms): {:?} -> 立即执行 robot.relax",
+                    asr_res.latency_ms, transcript
+                );
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.last_transcript = transcript.clone();
+                    s.last_keyword = "robot:relax_robot".into();
+                    s.last_transcript_at = unix_now_f64();
+                }
+                if let Some(h) = cue_handle {
+                    let _ = tokio::time::timeout(Duration::from_millis(800), h).await;
+                }
+                match self.relax_robot_motion().await {
+                    Ok(_) => {
+                        let _ = self.speak_text("已卸力放松。").await;
+                    }
+                    Err(e) => warn!("语音即时卸力失败: {e}"),
+                }
+                return;
+            }
+
+            let robot_routing = self.robot_gate.is_some() && self.action_router.is_some();
+            let fast_keywords: Vec<String> = if robot_routing {
+                self.config
+                    .asr
+                    .keywords
+                    .iter()
+                    .filter(|kw| !is_generic_wake_keyword(kw))
+                    .cloned()
+                    .collect()
+            } else {
+                self.config.asr.keywords.clone()
+            };
+            let matched = match_keywords(&transcript, &fast_keywords).map(str::to_owned);
             {
                 let mut s = self.state.lock().unwrap();
                 s.last_transcript = transcript.clone();
                 s.last_keyword = matched.clone().unwrap_or_default();
                 s.last_transcript_at = unix_now_f64();
             }
-            let Some(kw) = matched else {
+
+            if let Some(kw) = matched {
+                info!(
+                    "语音转写命中机票关键词 [{}] ({}ms): {:?} -> 快速触发机票识别",
+                    kw, asr_res.latency_ms, transcript
+                );
+                trigger_source = format!("voice_keyword:{kw}");
+                user_prompt = Some(format!(
+                    "用户语音指令：「{transcript}」。请从相机画面中提取机票或登机牌信息并简短中文播报。"
+                ));
+            } else if let (Some(gate), Some(router)) = (&self.robot_gate, &self.action_router) {
+                if transcript.is_empty() {
+                    info!("语音转写为空 ({}ms)，静默忽略", asr_res.latency_ms);
+                    if let Some(h) = cue_handle {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+                    }
+                    return;
+                }
+                if gate.catalog().is_empty() {
+                    let _ = gate.refresh_catalog().await;
+                }
+                let catalog = gate.catalog();
+                match router.route(&transcript, &catalog, gate.head_rad()).await {
+                    Ok(RouteDecision::StaySilent { latency_ms }) => {
+                        info!(
+                            "语音经大模型路由判定为静默忽略 (ASR {}ms + LLM {}ms): {:?}",
+                            asr_res.latency_ms, latency_ms, transcript
+                        );
+                        if let Some(h) = cue_handle {
+                            let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+                        }
+                        return;
+                    }
+                    Ok(RouteDecision::ScanTicket { user_prompt: prompt }) => {
+                        info!(
+                            "语音经大模型路由命中机票识别 (ASR {}ms): {:?}",
+                            asr_res.latency_ms, transcript
+                        );
+                        if let Ok(mut s) = self.state.lock() {
+                            s.last_keyword = "llm:scan_ticket".into();
+                        }
+                        trigger_source = "voice_llm:scan_ticket".into();
+                        user_prompt = Some(prompt);
+                    }
+                    Ok(RouteDecision::RobotAction {
+                        tool,
+                        arguments,
+                        latency_ms,
+                    }) => {
+                        info!(
+                            "语音经大模型路由命中机器人动作 (ASR {}ms + LLM {}ms): {:?} -> {}({})",
+                            asr_res.latency_ms, latency_ms, transcript, tool, arguments
+                        );
+                        if let Ok(mut s) = self.state.lock() {
+                            s.last_keyword = format!("robot:{tool}");
+                        }
+                        if let Some(h) = cue_handle {
+                            let _ = tokio::time::timeout(Duration::from_millis(1500), h).await;
+                        }
+                        if tool == "enable_robot" {
+                            if !self.config.robot.allow_voice_enable
+                                || !match_voice_enable_phrase(&transcript)
+                            {
+                                warn!(
+                                    "语音使能双保险拦截（忽略大模型误触发）: allow={} transcript={:?}",
+                                    self.config.robot.allow_voice_enable, transcript
+                                );
+                                return;
+                            }
+                            let pre = gate.readiness().await;
+                            if pre.motion_ready {
+                                info!("机器人已处于使能就绪状态，无需重复上力");
+                                let _ = self.speak_text("我已经是使能状态了。").await;
+                                return;
+                            }
+                            let warning = self.config.robot.enable_warning_text.trim().to_owned();
+                            if !warning.is_empty()
+                                && let Err(se) = self.speak_text(&warning).await
+                            {
+                                debug!("播报使能前安全提示失败（继续上力）: {se}");
+                            }
+                            match self.enable_robot_motion().await {
+                                Ok(rec) => {
+                                    info!("语音触发两步使能完成: {}", rec.message);
+                                    if rec.status == "already_enabled" {
+                                        let _ = self.speak_text("我已经是使能状态了。").await;
+                                    } else {
+                                        let _ = self.speak_text("已使能就绪。").await;
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("语音触发两步使能失败: {e}");
+                                    if self.config.robot.speak_on_denied {
+                                        let _ = self
+                                            .speak_text("使能失败，请检查小鸭姿态后重试。")
+                                            .await;
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if tool == "relax_robot" {
+                            match self.relax_robot_motion().await {
+                                Ok(rec) => {
+                                    info!("语音触发卸力完成: {}", rec.message);
+                                    let _ = self.speak_text("已卸力放松。").await;
+                                }
+                                Err(e) => {
+                                    warn!("语音触发卸力失败: {e}");
+                                }
+                            }
+                            return;
+                        }
+                        match self.execute_robot_tool(&tool, &arguments).await {
+                            Ok(rec) => info!("语音触发机器人动作完成: {} ({})", rec.tool, rec.message),
+                            Err(e) => {
+                                warn!("语音触发机器人动作被拦截/失败: {e}");
+                                if self.config.robot.speak_on_denied {
+                                    let hint = format_denied_speech(
+                                        &e.to_string(),
+                                        self.config.robot.allow_voice_enable,
+                                    );
+                                    if let Err(se) = self.speak_text(hint).await {
+                                        debug!("播报动作拦截提示失败: {se}");
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("百炼大模型动作路由失败（跳过本次触发）: {e}");
+                        if let Some(h) = cue_handle {
+                            let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+                        }
+                        return;
+                    }
+                }
+            } else {
                 info!(
                     "语音转写未命中关键词，忽略 ({}ms): {:?}",
                     asr_res.latency_ms,
@@ -650,15 +1305,7 @@ impl TicketAssistantPipeline {
                     let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
                 }
                 return;
-            };
-            info!(
-                "语音转写命中关键词 [{}] ({}ms): {:?} -> 触发机票识别",
-                kw, asr_res.latency_ms, transcript
-            );
-            trigger_source = format!("voice_keyword:{kw}");
-            user_prompt = Some(format!(
-                "用户语音指令：「{transcript}」。请从相机画面中提取机票或登机牌信息并简短中文播报。"
-            ));
+            }
         }
 
         if let Some(h) = cue_handle {

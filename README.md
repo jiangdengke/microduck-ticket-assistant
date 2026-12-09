@@ -7,6 +7,7 @@
 - **不抢占相机的按需抓拍（`mediad`）**：通过 `tokio-tungstenite` 连接 `ws://127.0.0.1:8443` 申请临时唤醒租约、经 `/run/mediad/media.sock` 监测自动曝光稳定（上限 2.5s），再从 `http://127.0.0.1:8080/frame` 获取已旋转转正的高清 PNG，不抢占 `/dev/video0`，不破坏官方控制台，平时自动休眠降温。
 - **并行提示 + 阿里云百炼 Agent / 视觉识别**：命中关键词瞬间同时播放启动时已预热缓存的提示音（0ms 延迟）与唤醒相机抓拍，零额外等待；自动路由至 **百炼智能体应用 API**（填 `DASHSCOPE_API_KEY` + `ALIYUN_AGENT_APP_ID`）或 **百炼 `qwen3-vl-plus` 视觉模型**（仅填 `DASHSCOPE_API_KEY`），识别机票后以「尊敬的 XX 旅客您好」播报航班号、航站楼、登机口与规范中文登机时间（默认隐藏行程起降地与座位号保护隐私）。
 - **休息室到登机口精准测距（确定性本地查表）**：内嵌 **V17 国内休息室**测距表（28 个登机口 `401–424 / 926–929` + 演示口 `H22 / 7` 与 5 个周边地标，零大模型幻觉、支持热加载自定义 `.json` / `.xlsx` 替换），识别出登机口后自动追加精确步行米数与预计步行分钟数。
+- **实体小鸭原生动作联动（`robotd` + `padd` + 大模型 Function Calling）**：直连本机 `/run/robotd.sock` 动态读取实机 **13 项官方表情**（点头、摇头、好奇、思考、大笑、生气、调皮、难过等）、**7 项身体动作技能**（翻滚、左/右脚踢、滑轮站立、装死、低头捡物、起坐切换）、**4 轴头部姿态**与**短距离行走/转向**；语音经 ASR 转写后，明确机票词走 0ms 快速通道，其余指令由大模型 Function Calling（支持百炼 `qwen-flash` 或任意 OpenAI 兼容模型如 `cn:deepseek-v4.1-flash`）动态路由，全程遵守官方 `padd` 实体手柄输入租约、HOME/力矩/策略安全闸门与有声表情回声抑制；同时支持脱离手柄的**语音两步使能/即时卸力**（口令+大模型双重防误触校验，上力前语音安全播报缓冲，卸力 0ms 急停直达）。
 - **双引擎原生 Rust TTS + Symphonia 内存解码播报（带回声抑制）**：
   - 默认内置原生 Rust **`Edge-TTS`** 客户端（对齐 `edge-tts 7.4.2` `Sec-MS-GEC` v2 令牌协议与 403 `Date` 时钟偏移自动校准，免费免密）；
   - 同时内置原生 Rust **阿里云 DashScope CosyVoice WebSocket** TTS 客户端（`run-task` / `continue-task` / `finish-task`，免 Python SDK，复用 `DASHSCOPE_API_KEY`）；
@@ -103,7 +104,10 @@ microduck-ticket-assistant/
 │   ├── main.rs                       # CLI 入口（run / scan / speak / test-mic / test-camera）
 │   ├── config.rs                     # 配置模型（.env + JSON + 环境变量覆盖，与旧版 100% 兼容）
 │   ├── lounge.rs                     # V17 休息室测距查表与步行时间估算（内嵌 JSON + 外部 JSON / XLSX）
-│   ├── pipeline.rs                   # tokio 核心编排（VAD -> 叮/ASR -> 并行提示+抓拍 -> 百炼 -> 测距 -> TTS）
+│   ├── pipeline.rs                   # tokio 核心编排（VAD -> 叮/ASR -> 机票识别 / 大模型动作路由 -> TTS）
+│   ├── robot/
+│   │   ├── mod.rs                    # robotd Unix Socket RPC + padd 输入租约 + ActionGate 安全闸门
+│   │   └── router.rs                 # OpenAI 兼容 Function Calling 语音动作路由器（qwen-flash / deepseek 等）
 │   ├── server.rs                     # axum 局域网 HTTP 控制与调试接口 (:8095)
 │   ├── hardware/
 │   │   ├── microphone.rs             # HAT 右声道采集 + OrtSileroVad/能量双后端 VAD + 回声抑制
@@ -186,6 +190,11 @@ ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 | `POST /speak` | 让鸭子直接播报一段指定中文 | `curl -X POST http://192.168.0.103:8095/speak -H 'Content-Type: application/json' -d '{"text":"请对准登机牌"}'` |
 | `GET /frame` | 查看鸭子最近一次拍到的转正 PNG 照片 | `http://192.168.0.103:8095/frame` |
 | `GET /audio/latest` | 下载鸭子最近捕获的一段人声 WAV | `http://192.168.0.103:8095/audio/latest` |
+| `GET /robot/status` | 查询 `robotd` 连接状态、HOME/力矩就绪度、电量、已加载的 13 项表情与 7 项技能清单 | `http://192.168.0.103:8095/robot/status` |
+| `POST /robot/voice-route` | 测试大模型语音动作路由（`execute: false` 为安全演练不触发舵机） | `curl -X POST http://192.168.0.103:8095/robot/voice-route -H 'Content-Type: application/json' -d '{"text":"往前走两步","execute":false}'` |
+| `POST /robot/action` | 通过安全闸门直接触发单个机器人动作工具 | `curl -X POST http://192.168.0.103:8095/robot/action -H 'Content-Type: application/json' -d '{"tool":"express_emotion","arguments":{"emotion":"yes"}}'` |
+| `POST /robot/enable` / `POST /robot/relax` | 脱离手柄一键两步使能（`robot.init` 回 HOME + `robot.enable` 开策略）与即时急停卸力（`robot.relax`） | `curl -X POST http://192.168.0.103:8095/robot/enable` |
+| `POST /robot/home` | 单步仅执行 `robot.init` 回 HOME（不开启行走策略） | `curl -X POST http://192.168.0.103:8095/robot/home` |
 
 ### 鸭子本机 CLI 单项测试命令
 ```bash
@@ -223,6 +232,11 @@ ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 | `lounge.data_path` | `""` | 留空用内嵌 JSON；也可指定自定义 `.json` / `.xlsx` 测距表路径 |
 | `lounge.walk_speed_m_per_min` | `75.0` | 步行时间估算速度（米/分钟） |
 | `tts.provider` | `"edge"` | `"edge"`（免密原生客户端）或 `"aliyun"`（DashScope CosyVoice 原生 WS 客户端） |
+| `robot.enabled` | `true` | 是否启用本机 `robotd` 动作联动与语音大模型动作路由 |
+| `robot.router_model` | `"qwen-flash"` | 动作路由大模型（支持 `ROBOT_ROUTER_ENDPOINT` + `ROBOT_ROUTER_API_KEY` 对接独立 OpenAI 兼容网关，如 `cn:deepseek-v4.1-flash`） |
+| `robot.padd_lease_enabled` | `true` | 是否遵守 `/run/padd/ai-input` 实体手柄输入租约（实体手柄操作可随时抢断 AI 动作） |
+| `robot.speak_on_denied` | `true` | 未回 HOME 或动作被安全闸门拦截时，是否语音礼貌提示原因 |
+| `robot.allow_voice_enable` | `true` | 是否允许语音明确口令脱离手柄执行两步使能（含双重防误触校验与上力前语音安全提示） |
 
 ---
 

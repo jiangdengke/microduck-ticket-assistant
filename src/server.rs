@@ -1,5 +1,7 @@
 //! Lightweight `axum` HTTP control & inspection server (:8095).
-//! Exposes `GET /`, `GET /health`, `GET /frame`, `GET /audio/latest`, `POST /trigger`, `POST /speak`.
+//! Exposes `GET /`, `GET /health`, `GET /frame`, `GET /audio/latest`, `POST /trigger`, `POST /speak`,
+//! plus robot action endpoints: `GET /robot/status`, `POST /robot/action`, `POST /robot/voice-route`,
+//! `POST /robot/enable`, `POST /robot/relax`, `POST /robot/home`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use tracing::info;
 
 use crate::config::ServerConfig;
 use crate::pipeline::{PipelineError, TicketAssistantPipeline};
+use crate::robot::RobotError;
 
 #[derive(Debug, Default, Deserialize)]
 struct TriggerBody {
@@ -31,6 +34,22 @@ struct TriggerBody {
 struct SpeakBody {
     #[serde(default)]
     text: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RobotActionBody {
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VoiceRouteBody {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    execute: bool,
 }
 
 fn no_store_json(status: StatusCode, payload: Value) -> Response {
@@ -120,6 +139,105 @@ async fn handle_speak(
     }
 }
 
+async fn handle_robot_status(State(pipeline): State<Arc<TicketAssistantPipeline>>) -> Response {
+    no_store_json(StatusCode::OK, pipeline.robot_status().await)
+}
+
+async fn handle_robot_action(
+    State(pipeline): State<Arc<TicketAssistantPipeline>>,
+    Json(body): Json<RobotActionBody>,
+) -> Response {
+    let tool = body.tool.trim().to_owned();
+    if tool.is_empty() {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "缺少 tool 参数" }),
+        );
+    }
+    let args = if body.arguments.is_null() {
+        json!({})
+    } else {
+        body.arguments
+    };
+    match pipeline.execute_robot_tool(&tool, &args).await {
+        Ok(rec) => no_store_json(
+            StatusCode::OK,
+            json!({ "ok": true, "execution": rec }),
+        ),
+        Err(RobotError::Denied(msg)) => no_store_json(
+            StatusCode::CONFLICT,
+            json!({ "ok": false, "error": msg }),
+        ),
+        Err(RobotError::Transport(msg)) => no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "error": msg }),
+        ),
+    }
+}
+
+async fn handle_robot_voice_route(
+    State(pipeline): State<Arc<TicketAssistantPipeline>>,
+    Json(body): Json<VoiceRouteBody>,
+) -> Response {
+    match pipeline.route_voice_text(&body.text, body.execute).await {
+        Ok(payload) => {
+            let status = if payload.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::OK
+            };
+            no_store_json(status, payload)
+        }
+        Err(msg) => {
+            let status = if msg.contains("缺少") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            no_store_json(status, json!({ "ok": false, "error": msg }))
+        }
+    }
+}
+
+async fn handle_robot_enable(State(pipeline): State<Arc<TicketAssistantPipeline>>) -> Response {
+    match pipeline.enable_robot_motion().await {
+        Ok(rec) => no_store_json(StatusCode::OK, json!({ "ok": true, "execution": rec })),
+        Err(RobotError::Denied(msg)) => {
+            no_store_json(StatusCode::CONFLICT, json!({ "ok": false, "error": msg }))
+        }
+        Err(RobotError::Transport(msg)) => no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "error": msg }),
+        ),
+    }
+}
+
+async fn handle_robot_relax(State(pipeline): State<Arc<TicketAssistantPipeline>>) -> Response {
+    match pipeline.relax_robot_motion().await {
+        Ok(rec) => no_store_json(StatusCode::OK, json!({ "ok": true, "execution": rec })),
+        Err(RobotError::Denied(msg)) => {
+            no_store_json(StatusCode::CONFLICT, json!({ "ok": false, "error": msg }))
+        }
+        Err(RobotError::Transport(msg)) => no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "error": msg }),
+        ),
+    }
+}
+
+async fn handle_robot_home(State(pipeline): State<Arc<TicketAssistantPipeline>>) -> Response {
+    match pipeline.operator_home().await {
+        Ok(res) => no_store_json(StatusCode::OK, json!({ "ok": true, "result": res })),
+        Err(RobotError::Denied(msg)) => {
+            no_store_json(StatusCode::CONFLICT, json!({ "ok": false, "error": msg }))
+        }
+        Err(RobotError::Transport(msg)) => no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "error": msg }),
+        ),
+    }
+}
+
 pub fn build_router(pipeline: Arc<TicketAssistantPipeline>) -> Router {
     Router::new()
         .route("/", get(handle_health))
@@ -128,6 +246,12 @@ pub fn build_router(pipeline: Arc<TicketAssistantPipeline>) -> Router {
         .route("/audio/latest", get(handle_audio_latest))
         .route("/trigger", post(handle_trigger))
         .route("/speak", post(handle_speak))
+        .route("/robot/status", get(handle_robot_status))
+        .route("/robot/action", post(handle_robot_action))
+        .route("/robot/voice-route", post(handle_robot_voice_route))
+        .route("/robot/enable", post(handle_robot_enable))
+        .route("/robot/relax", post(handle_robot_relax))
+        .route("/robot/home", post(handle_robot_home))
         .with_state(pipeline)
 }
 
@@ -157,7 +281,7 @@ impl ControlHTTPServer {
         });
 
         info!(
-            "HTTP 控制接口已启动: http://{}:{} (GET /health, POST /trigger, POST /speak, GET /frame)",
+            "HTTP 控制接口已启动: http://{}:{} (GET /health, POST /trigger, POST /speak, GET /frame, GET /robot/status, POST /robot/action, POST /robot/voice-route)",
             addr.ip(),
             addr.port()
         );

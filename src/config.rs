@@ -218,6 +218,7 @@ pub struct AgentConfig {
     pub app_id: String,
     pub workspace_id: String,
     pub endpoint: String,
+    pub vl_api_key: String,
     pub vl_endpoint: String,
     pub vl_model: String,
     pub max_images: usize,
@@ -234,6 +235,7 @@ impl Default for AgentConfig {
             app_id: String::new(),
             workspace_id: String::new(),
             endpoint: "https://dashscope.aliyuncs.com/api/v1/apps/{app_id}/completion".into(),
+            vl_api_key: String::new(),
             vl_endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
                 .into(),
             vl_model: "qwen3-vl-plus".into(),
@@ -347,6 +349,47 @@ impl Default for LoungeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct RobotConfig {
+    pub enabled: bool,
+    pub socket_path: String,
+    pub padd_input_dir: String,
+    pub padd_settings_path: String,
+    pub padd_lease_enabled: bool,
+    pub mute_expressions: bool,
+    pub speak_on_denied: bool,
+    pub allow_voice_enable: bool,
+    pub enable_warning_text: String,
+    pub router_api_key: String,
+    pub router_model: String,
+    pub router_endpoint: String,
+    pub router_timeout_s: f64,
+    pub head_rad: f64,
+}
+
+impl Default for RobotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            socket_path: "/run/robotd.sock".into(),
+            padd_input_dir: "/run/padd/ai-input".into(),
+            padd_settings_path: "/run/padd/input-settings.json".into(),
+            padd_lease_enabled: true,
+            mute_expressions: false,
+            speak_on_denied: true,
+            allow_voice_enable: true,
+            enable_warning_text: "收到，即将上力归位，请注意安全。".into(),
+            router_api_key: String::new(),
+            router_model: "qwen-flash".into(),
+            router_endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+                .into(),
+            router_timeout_s: 15.0,
+            head_rad: 2.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     pub enabled: bool,
     pub host: String,
@@ -372,6 +415,7 @@ pub struct AppConfig {
     pub asr: ASRConfig,
     pub tts: TTSConfig,
     pub lounge: LoungeConfig,
+    pub robot: RobotConfig,
     pub server: ServerConfig,
     pub trigger_cooldown_s: f64,
     pub announce_before_scan: bool,
@@ -390,6 +434,7 @@ impl Default for AppConfig {
             asr: ASRConfig::default(),
             tts: TTSConfig::default(),
             lounge: LoungeConfig::default(),
+            robot: RobotConfig::default(),
             server: ServerConfig::default(),
             trigger_cooldown_s: 2.0,
             announce_before_scan: true,
@@ -408,11 +453,17 @@ impl AppConfig {
         if !copy.agent.api_key.is_empty() {
             copy.agent.api_key = "***".into();
         }
+        if !copy.agent.vl_api_key.is_empty() {
+            copy.agent.vl_api_key = "***".into();
+        }
         if !copy.asr.api_key.is_empty() {
             copy.asr.api_key = "***".into();
         }
         if !copy.tts.aliyun_api_key.is_empty() {
             copy.tts.aliyun_api_key = "***".into();
+        }
+        if !copy.robot.router_api_key.is_empty() {
+            copy.robot.router_api_key = "***".into();
         }
         copy
     }
@@ -485,7 +536,16 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
     cfg.agent.app_id = env.string("ALIYUN_AGENT_APP_ID", cfg.agent.app_id.clone());
     cfg.agent.workspace_id = env.string("ALIYUN_WORKSPACE_ID", cfg.agent.workspace_id.clone());
     cfg.agent.endpoint = env.string("ALIYUN_AGENT_ENDPOINT", cfg.agent.endpoint.clone());
-    cfg.agent.vl_endpoint = env.string("ALIYUN_VL_ENDPOINT", cfg.agent.vl_endpoint.clone());
+    let vl_key_fallback = if !cfg.agent.vl_api_key.trim().is_empty() {
+        cfg.agent.vl_api_key.clone()
+    } else {
+        cfg.agent.api_key.clone()
+    };
+    cfg.agent.vl_api_key = env.string("ALIYUN_VL_API_KEY", vl_key_fallback);
+    cfg.agent.vl_endpoint = normalize_chat_completions_url(&env.string(
+        "ALIYUN_VL_ENDPOINT",
+        cfg.agent.vl_endpoint.clone(),
+    ));
     cfg.agent.vl_model = env.string("ALIYUN_VL_MODEL", cfg.agent.vl_model.clone());
     cfg.agent.max_images = env.usize("ALIYUN_MAX_IMAGES", cfg.agent.max_images);
     cfg.agent.timeout_s = env.f64("ALIYUN_AGENT_TIMEOUT_S", cfg.agent.timeout_s);
@@ -543,6 +603,37 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
     cfg.lounge.walk_speed_m_per_min =
         env.f64("LOUNGE_WALK_SPEED", cfg.lounge.walk_speed_m_per_min);
 
+    cfg.robot.enabled = env.bool("ROBOT_ENABLED", cfg.robot.enabled);
+    cfg.robot.socket_path = env.string("ROBOT_SOCKET_PATH", cfg.robot.socket_path.clone());
+    cfg.robot.padd_input_dir = env.string("ROBOT_PADD_INPUT_DIR", cfg.robot.padd_input_dir.clone());
+    cfg.robot.padd_settings_path =
+        env.string("ROBOT_PADD_SETTINGS_PATH", cfg.robot.padd_settings_path.clone());
+    cfg.robot.padd_lease_enabled =
+        env.bool("ROBOT_PADD_LEASE_ENABLED", cfg.robot.padd_lease_enabled);
+    cfg.robot.mute_expressions = env.bool("ROBOT_MUTE_EXPRESSIONS", cfg.robot.mute_expressions);
+    cfg.robot.speak_on_denied = env.bool("ROBOT_SPEAK_ON_DENIED", cfg.robot.speak_on_denied);
+    cfg.robot.allow_voice_enable =
+        env.bool("ROBOT_ALLOW_VOICE_ENABLE", cfg.robot.allow_voice_enable);
+    cfg.robot.enable_warning_text = env.string(
+        "ROBOT_ENABLE_WARNING_TEXT",
+        cfg.robot.enable_warning_text.clone(),
+    );
+    let router_key_fallback = if !cfg.robot.router_api_key.trim().is_empty() {
+        cfg.robot.router_api_key.clone()
+    } else if !cfg.agent.api_key.trim().is_empty() {
+        cfg.agent.api_key.clone()
+    } else {
+        cfg.asr.api_key.clone()
+    };
+    cfg.robot.router_api_key = env.string("ROBOT_ROUTER_API_KEY", router_key_fallback);
+    cfg.robot.router_model = env.string("ROBOT_ROUTER_MODEL", cfg.robot.router_model.clone());
+    cfg.robot.router_endpoint = normalize_chat_completions_url(&env.string(
+        "ROBOT_ROUTER_ENDPOINT",
+        cfg.robot.router_endpoint.clone(),
+    ));
+    cfg.robot.router_timeout_s = env.f64("ROBOT_ROUTER_TIMEOUT_S", cfg.robot.router_timeout_s);
+    cfg.robot.head_rad = env.f64("ROBOT_HEAD_RAD", cfg.robot.head_rad);
+
     cfg.server.enabled = env.bool("HTTP_SERVER_ENABLED", cfg.server.enabled);
     cfg.server.host = env.string("HTTP_SERVER_HOST", cfg.server.host.clone());
     cfg.server.port = env.u16("HTTP_SERVER_PORT", cfg.server.port);
@@ -551,6 +642,18 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
     cfg.voice_ack_cue_enabled = env.bool("VOICE_ACK_CUE_ENABLED", cfg.voice_ack_cue_enabled);
     cfg.voice_ack_cue_volume = env.f64("VOICE_ACK_CUE_VOLUME", cfg.voice_ack_cue_volume);
     cfg.save_artifacts_dir = env.string("SAVE_ARTIFACTS_DIR", cfg.save_artifacts_dir.clone());
+}
+
+pub fn normalize_chat_completions_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.ends_with("/chat/completions") {
+        return trimmed.to_owned();
+    }
+    if trimmed.ends_with("/v1") {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
 }
 
 #[cfg(test)]
@@ -582,6 +685,19 @@ mod tests {
         assert_eq!(redacted.agent.api_key, "***");
         assert_eq!(redacted.asr.api_key, "***");
         assert_eq!(redacted.tts.aliyun_api_key, "***");
+        assert_eq!(redacted.robot.router_api_key, "***");
+        assert_eq!(
+            normalize_chat_completions_url("https://example.com/"),
+            "https://example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_completions_url("https://example.com/v1"),
+            "https://example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_completions_url("https://example.com/v1/chat/completions"),
+            "https://example.com/v1/chat/completions"
+        );
     }
 
     #[test]

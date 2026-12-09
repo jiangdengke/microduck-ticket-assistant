@@ -1,0 +1,1985 @@
+//! Native `robotd` Unix-socket IPC client, `padd` input-lease manager, and safety-gated `ActionGate`.
+//! Mirrors Microduck Console Studio V315's `ai_action_gate.py` & `ai_input_lease.py` directly on-device.
+
+pub mod router;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::config::RobotConfig;
+
+pub use router::{ActionRouter, BailianActionRouter, RouteDecision};
+
+const HEAD_KEYS: &[&str] = &["neck_pitch", "head_pitch", "head_yaw", "head_roll"];
+const ALLOWED_EXPRESSIONS: &[&str] = &[
+    "sad",
+    "devastated",
+    "curious",
+    "mmh",
+    "yes",
+    "yes_fast",
+    "no",
+    "angry",
+    "excited",
+    "laugh",
+    "mock",
+    "defiant",
+    "impatient",
+];
+const PADD_LEASE_TTL_MS: u64 = 750;
+const PADD_LEASE_MAX_FUTURE_MS: u64 = 1500;
+const PADD_LEASE_MAX_ACTION_SECS: u64 = 20;
+
+#[derive(Debug, Error)]
+pub enum RobotError {
+    #[error("{0}")]
+    Denied(String),
+    #[error("{0}")]
+    Transport(String),
+}
+
+#[async_trait]
+pub trait RobotRpc: Send + Sync {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RobotError>;
+}
+
+/// Direct JSON-RPC 2.0 client over `/run/robotd.sock`.
+pub struct UnixRobotRpc {
+    socket_path: PathBuf,
+    timeout: Duration,
+}
+
+impl UnixRobotRpc {
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+#[async_trait]
+impl RobotRpc for UnixRobotRpc {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RobotError> {
+        let sock_path = self.socket_path.clone();
+        let req_line = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            })
+        );
+
+        let fut = async move {
+            let mut stream = UnixStream::connect(&sock_path).await.map_err(|e| {
+                RobotError::Transport(format!("无法连接 robotd ({}): {e}", sock_path.display()))
+            })?;
+            stream
+                .write_all(req_line.as_bytes())
+                .await
+                .map_err(|e| RobotError::Transport(format!("发送 robotd RPC 失败: {e}")))?;
+
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| RobotError::Transport(format!("读取 robotd 响应失败: {e}")))?;
+            if n == 0 {
+                return Err(RobotError::Transport("robotd 提前关闭了连接".into()));
+            }
+            let reply: Value = serde_json::from_str(line.trim())
+                .map_err(|e| RobotError::Transport(format!("解析 robotd JSON 失败: {e}")))?;
+            if let Some(err) = reply.get("error")
+                && !err.is_null()
+            {
+                let msg = err
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| err.to_string());
+                return Err(RobotError::Denied(msg));
+            }
+            Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+        };
+
+        tokio::time::timeout(self.timeout, fut)
+            .await
+            .map_err(|_| RobotError::Transport(format!("调用 robotd {method} 超时")))?
+    }
+}
+
+/// Monotonic milliseconds since Linux boot (matches Python `time.monotonic_ns() // 1_000_000`
+/// and `padd`'s `CLOCK_MONOTONIC` lease checks on Linux).
+fn monotonic_ms() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // Read /proc/uptime or clock_gettime(CLOCK_MONOTONIC) — using /proc/uptime avoids unsafe FFI.
+        // Wait: on Linux, Rust's `std::time::Instant` uses CLOCK_MONOTONIC, and `/proc/uptime` is
+        // CLOCK_BOOTTIME (matches CLOCK_MONOTONIC unless suspended). Better: check `uptime` only if
+        // needed, or call libc? We don't depend directly on libc in Cargo.toml, let's check if
+        // `/proc/uptime` vs clock_gettime matters: Radxa ZERO 3W never suspends, so `/proc/uptime`
+        // matches CLOCK_MONOTONIC within ~1ms, AND let's check `padd` clock source!
+        if let Ok(raw) = fs::read_to_string("/proc/uptime")
+            && let Some(first) = raw.split_whitespace().next()
+            && let Ok(secs) = first.parse::<f64>()
+        {
+            return (secs * 1000.0) as u64;
+        }
+    }
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1_000_000
+}
+
+fn padd_is_running(settings_path: &Path) -> bool {
+    if let Ok(raw) = fs::read_to_string(settings_path)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        && let Some(pid) = v.get("pid").and_then(|x| x.as_u64())
+        && pid > 0
+        && let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm"))
+        && comm.trim() == "padd"
+    {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.chars().all(|c| c.is_ascii_digit())
+                && let Ok(comm) = fs::read_to_string(entry.path().join("comm"))
+                && comm.trim() == "padd"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cancel_reason_text(code: &str) -> String {
+    match code.trim() {
+        "not-drive" => "实体手柄未处于行走控制模式".into(),
+        "recorder-busy" => "手柄正在录制、保存或回放，请结束后再执行 AI 动作".into(),
+        "not-neutral" => "请先松开实体手柄摇杆、扳机和按键".into(),
+        "imu-head" => "请先关闭实体手柄 IMU 头部跟随".into(),
+        "pose-active" => "实体手柄身体姿态尚未复位，请先回行走模式并松杆".into(),
+        "busy" => "已有另一个 AI 动作占用输入".into(),
+        "manual-start" => "实体手柄 Start 已中断 AI 动作".into(),
+        "manual-select" => "实体手柄 Select 已中断 AI 动作".into(),
+        other => format!("AI 输入租约已取消：{other}"),
+    }
+}
+
+fn write_atomic_u64(path: &Path, val: u64) -> Result<(), String> {
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|s| s.to_str()).unwrap_or("lease")
+    ));
+    fs::write(&tmp, format!("{val}\n")).map_err(|e| format!("写入租约文件失败: {e}"))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("替换租约文件失败: {e}")
+    })
+}
+
+fn read_u64_file(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+/// Bounded `/run/padd/ai-input/<token>.lease` guard so physical gamepad input never collides with AI actions.
+pub struct PaddInputLease {
+    dir: PathBuf,
+    token: String,
+    closed: Arc<AtomicBool>,
+    error: Arc<RwLock<Option<String>>>,
+    renew_task: Option<JoinHandle<()>>,
+    started: Instant,
+}
+
+impl PaddInputLease {
+    pub async fn acquire(dir: PathBuf, settings_path: PathBuf) -> Result<Self, RobotError> {
+        if !dir.exists() {
+            fs::create_dir_all(&dir)
+                .map_err(|e| RobotError::Denied(format!("无法创建手柄输入租约目录: {e}")))?;
+        }
+        let token = Uuid::new_v4().simple().to_string();
+        let lease_path = dir.join(format!("{token}.lease"));
+        let ack_path = dir.join(format!("{token}.ack"));
+        let solo_path = dir.join(format!("{token}.solo"));
+        let cancel_path = dir.join(format!("{token}.cancel"));
+
+        let requires_ack = padd_is_running(&settings_path);
+        let expiry = monotonic_ms() + PADD_LEASE_TTL_MS;
+        write_atomic_u64(&lease_path, expiry).map_err(RobotError::Denied)?;
+        if !requires_ack {
+            let _ = write_atomic_u64(&solo_path, expiry);
+            let _ = write_atomic_u64(&ack_path, expiry);
+        }
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(RwLock::new(None));
+        let started = Instant::now();
+
+        let r_dir = dir.clone();
+        let r_settings = settings_path.clone();
+        let r_token = token.clone();
+        let r_closed = closed.clone();
+        let r_error = error.clone();
+        let renew_task = tokio::spawn(async move {
+            let l_path = r_dir.join(format!("{r_token}.lease"));
+            let a_path = r_dir.join(format!("{r_token}.ack"));
+            let s_path = r_dir.join(format!("{r_token}.solo"));
+            let c_path = r_dir.join(format!("{r_token}.cancel"));
+            let mut interval = tokio::time::interval(Duration::from_millis(200));
+            interval.tick().await;
+            while !r_closed.load(Ordering::Relaxed) {
+                interval.tick().await;
+                if r_closed.load(Ordering::Relaxed) {
+                    break;
+                }
+                if started.elapsed() >= Duration::from_secs(PADD_LEASE_MAX_ACTION_SECS) {
+                    if let Ok(mut e) = r_error.write() {
+                        *e = Some("AI 动作输入租约超时".into());
+                    }
+                    r_closed.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if let Ok(raw) = fs::read_to_string(&c_path) {
+                    if let Ok(mut e) = r_error.write() {
+                        *e = Some(cancel_reason_text(&raw));
+                    }
+                    r_closed.store(true, Ordering::SeqCst);
+                    break;
+                }
+                let next_exp = monotonic_ms() + PADD_LEASE_TTL_MS;
+                if let Err(err) = write_atomic_u64(&l_path, next_exp) {
+                    if let Ok(mut e) = r_error.write() {
+                        *e = Some(err);
+                    }
+                    r_closed.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if !padd_is_running(&r_settings) {
+                    let _ = write_atomic_u64(&s_path, next_exp);
+                    let _ = write_atomic_u64(&a_path, next_exp);
+                } else if s_path.exists() {
+                    let _ = fs::remove_file(&s_path);
+                    let _ = fs::remove_file(&a_path);
+                }
+            }
+        });
+
+        let mut lease = Self {
+            dir,
+            token,
+            closed,
+            error,
+            renew_task: Some(renew_task),
+            started,
+        };
+
+        // Wait up to 1.2s for padd to ACK the lease expiry
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            if let Ok(raw) = fs::read_to_string(&cancel_path) {
+                lease.release().await;
+                return Err(RobotError::Denied(cancel_reason_text(&raw)));
+            }
+            if let Some(exp) = read_u64_file(&lease_path)
+                && let Some(ack) = read_u64_file(&ack_path)
+            {
+                let now = monotonic_ms();
+                if ack == exp
+                    && exp > now
+                    && exp.saturating_sub(now) <= PADD_LEASE_MAX_FUTURE_MS
+                {
+                    return Ok(lease);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        lease.release().await;
+        Err(RobotError::Denied(
+            "实体手柄服务未确认暂停输入，本次动作已取消".into(),
+        ))
+    }
+
+    pub fn ensure_current(&self) -> Result<(), RobotError> {
+        if let Ok(g) = self.error.read()
+            && let Some(msg) = g.as_ref()
+        {
+            return Err(RobotError::Denied(msg.clone()));
+        }
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(RobotError::Denied("AI 动作输入租约已关闭".into()));
+        }
+        if self.started.elapsed() >= Duration::from_secs(PADD_LEASE_MAX_ACTION_SECS) {
+            return Err(RobotError::Denied("AI 动作输入租约超时".into()));
+        }
+        let cancel_path = self.dir.join(format!("{}.cancel", self.token));
+        if let Ok(raw) = fs::read_to_string(&cancel_path) {
+            return Err(RobotError::Denied(cancel_reason_text(&raw)));
+        }
+        Ok(())
+    }
+
+    pub async fn release(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.renew_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(400), handle).await;
+        }
+        for suffix in ["lease", "ack", "solo", "cancel"] {
+            let _ = fs::remove_file(self.dir.join(format!("{}.{suffix}", self.token)));
+        }
+    }
+}
+
+impl Drop for PaddInputLease {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.renew_task.take() {
+            handle.abort();
+        }
+        for suffix in ["lease", "ack", "solo", "cancel"] {
+            let _ = fs::remove_file(self.dir.join(format!("{}.{suffix}", self.token)));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillEntry {
+    pub name: String,
+    pub duration_s: f64,
+    pub timeout_s: f64,
+    pub built_in: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpressionEntry {
+    pub name: String,
+    pub label: String,
+    pub meaning: String,
+    pub skill: String,
+    pub silent_skill: String,
+    pub silent: bool,
+    pub seconds: f64,
+    pub stays_seated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RobotCatalog {
+    pub skills: Vec<SkillEntry>,
+    pub expressions: Vec<ExpressionEntry>,
+    pub head_limits: BTreeMap<String, (f64, f64)>,
+}
+
+impl RobotCatalog {
+    pub fn from_robot_skills_report(report: &Value) -> Result<Self, RobotError> {
+        let mut skills = Vec::new();
+        if let Some(arr) = report.get("skills").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let duration = item
+                    .get("duration")
+                    .and_then(|v| v.as_f64())
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .unwrap_or(3.0);
+                let unwind = item
+                    .get("unwind_s")
+                    .and_then(|v| v.as_f64())
+                    .filter(|u| u.is_finite() && *u >= 0.0)
+                    .unwrap_or(0.0);
+                let timeout_s = (duration + unwind + 2.5).clamp(3.0, 18.0);
+                skills.push(SkillEntry {
+                    name: name.to_owned(),
+                    duration_s: duration,
+                    timeout_s,
+                    built_in: false,
+                });
+            }
+        }
+        if let Some(arr) = report.get("built_in").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(name) = item.as_str() else {
+                    continue;
+                };
+                if matches!(name, "sit_toggle" | "ground_pick")
+                    && !skills.iter().any(|s| s.name == name)
+                {
+                    skills.push(SkillEntry {
+                        name: name.to_owned(),
+                        duration_s: 3.0,
+                        timeout_s: 10.0,
+                        built_in: true,
+                    });
+                }
+            }
+        }
+
+        let mut expressions = Vec::new();
+        if let Some(arr) = report.get("expressions").and_then(|v| v.as_array()) {
+            for row in arr {
+                let Some(name) = row.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !ALLOWED_EXPRESSIONS.contains(&name) {
+                    continue;
+                }
+                let label = row
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(name)
+                    .to_owned();
+                let meaning = row
+                    .get("meaning")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let silent = row.get("silent").and_then(|v| v.as_bool()).unwrap_or(false);
+                let skill = row
+                    .get("skill")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if silent {
+                            format!("emotion_silent_{name}")
+                        } else {
+                            format!("emotion_{name}")
+                        }
+                    });
+                let silent_skill = row
+                    .get("silent_skill")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("emotion_silent_{name}"));
+                let seconds = row
+                    .get("seconds")
+                    .and_then(|v| v.as_f64())
+                    .filter(|s| s.is_finite() && *s >= 0.1 && *s <= 15.0)
+                    .unwrap_or(2.0);
+                let stays_seated = row
+                    .get("stays_seated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(name == "devastated");
+                expressions.push(ExpressionEntry {
+                    name: name.to_owned(),
+                    label,
+                    meaning,
+                    skill,
+                    silent_skill,
+                    silent,
+                    seconds,
+                    stays_seated,
+                });
+            }
+        }
+
+        let mut head_limits = BTreeMap::new();
+        if let Some(axes) = report
+            .get("head_limits")
+            .and_then(|v| v.get("axes"))
+            .and_then(|v| v.as_object())
+        {
+            for &axis in HEAD_KEYS {
+                if let Some(span) = axes.get(axis)
+                    && let (Some(lo), Some(hi)) = (
+                        span.get("min").and_then(|v| v.as_f64()),
+                        span.get("max").and_then(|v| v.as_f64()),
+                    )
+                    && lo.is_finite()
+                    && hi.is_finite()
+                    && lo < hi
+                {
+                    head_limits.insert(axis.to_owned(), (lo, hi));
+                }
+            }
+        }
+
+        Ok(Self {
+            skills,
+            expressions,
+            head_limits,
+        })
+    }
+
+    /// Clamped head axis ranges bounded by `head_rad` amplitude setting.
+    pub fn head_ranges(&self, head_rad: f64) -> BTreeMap<String, (f64, f64)> {
+        let amp = head_rad.clamp(0.5, std::f64::consts::PI);
+        self.head_limits
+            .iter()
+            .map(|(k, &(lo, hi))| (k.clone(), (lo.max(-amp), hi.min(amp))))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty() && self.expressions.is_empty()
+    }
+
+    /// Generate OpenAI-compatible Function Calling tool definitions matching Microduck Console V315.
+    pub fn to_openai_tools(
+        &self,
+        head_rad: f64,
+        include_ticket_scan: bool,
+        allow_voice_enable: bool,
+    ) -> Vec<Value> {
+        let mut tools = Vec::new();
+        let make_tool = |name: &str, desc: &str, properties: Value, required: Vec<&str>| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": desc,
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                        "additionalProperties": false
+                    }
+                }
+            })
+        };
+
+        if include_ticket_scan {
+            tools.push(make_tool(
+                "scan_ticket",
+                "拍摄并识别用户手中的机票或登机牌信息（航班号、登机口、登机时间及 V17 休息室步行距离）。当用户要求看机票、查航班、查登机口、扫登机牌时调用。",
+                json!({}),
+                vec![],
+            ));
+        }
+
+        if !self.skills.is_empty() {
+            let names: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
+            let labels = names
+                .iter()
+                .map(|n| match *n {
+                    "roulade" => "roulade=翻滚",
+                    "kick_left" => "kick_left=左脚踢",
+                    "kick_right" => "kick_right=右脚踢",
+                    "roller_stand" => "roller_stand=滑轮站立",
+                    "play_dead" => "play_dead=装死",
+                    "ground_pick" => "ground_pick=低头捡物",
+                    "sit_toggle" => "sit_toggle=起坐切换",
+                    other => other,
+                })
+                .collect::<Vec<_>>()
+                .join("；");
+            tools.push(make_tool(
+                "perform_skill",
+                &format!(
+                    "执行当前实机已安装的指定模型身体动作。仅限枚举中存在的技能：{labels}。"
+                ),
+                json!({
+                    "skill": {
+                        "type": "string",
+                        "enum": names,
+                        "description": "要执行的技能名称"
+                    }
+                }),
+                vec!["skill"],
+            ));
+        }
+
+        if !self.expressions.is_empty() {
+            let names: Vec<&str> = self.expressions.iter().map(|e| e.name.as_str()).collect();
+            let meanings = self
+                .expressions
+                .iter()
+                .map(|e| format!("{}={}（{}）", e.name, e.label, e.meaning))
+                .collect::<Vec<_>>()
+                .join("；");
+            tools.push(make_tool(
+                "express_emotion",
+                &format!(
+                    "播放指定官方表情（带原生头部、嘴巴、身体曲线及默认鸭子音效）。点头同意、摇头否认、好奇、思考、开心大笑、生气、调皮、难过等情绪或互动优先用它。可选值：{meanings}"
+                ),
+                json!({
+                    "emotion": {
+                        "type": "string",
+                        "enum": names,
+                        "description": "官方表情英文标识"
+                    }
+                }),
+                vec!["emotion"],
+            ));
+        }
+
+        if self.skills.iter().any(|s| s.name == "sit_toggle") {
+            tools.push(make_tool(
+                "sit_down",
+                "让小鸭坐下（当用户说坐下、蹲下时调用）。",
+                json!({}),
+                vec![],
+            ));
+            tools.push(make_tool(
+                "stand_up",
+                "清除头部偏移并让小鸭从坐姿站起来（当用户说站起来、起立、起身时调用）。",
+                json!({}),
+                vec![],
+            ));
+        }
+
+        tools.push(make_tool(
+            "walk_short",
+            "使用现有 Walk 模型短距离行走、后退、侧移或原地转向，最多 3 秒，结束后自动停步。往前走 vx>0（常用 0.15~0.25），后退 vx<0，原地左转 vyaw>0（常用 0.8~1.2）、右转 vyaw<0 且 vx=vy=0。",
+            json!({
+                "vx": {"type": "number", "minimum": -0.3, "maximum": 0.3, "description": "前后速度 m/s，正向前负向后"},
+                "vy": {"type": "number", "minimum": -0.2, "maximum": 0.2, "description": "左右侧移速度 m/s，正向左负向右"},
+                "vyaw": {"type": "number", "minimum": -1.5, "maximum": 1.5, "description": "转向角速度 rad/s，正左转负右转"},
+                "seconds": {"type": "number", "minimum": 0.1, "maximum": 3.0, "description": "持续秒数"}
+            }),
+            vec!["vx", "vy", "vyaw", "seconds"],
+        ));
+
+        tools.push(make_tool(
+            "stop_moving",
+            "立刻停止行走或转向（当用户说停下、别动、站住时调用）。",
+            json!({}),
+            vec![],
+        ));
+
+        tools.push(make_tool(
+            "body_pose",
+            "短暂调整身体高度、俯仰或侧倾，自动复位。",
+            json!({
+                "z": {"type": "number", "minimum": -0.025, "maximum": 0.01, "description": "身体升降米"},
+                "pitch": {"type": "number", "minimum": -0.25, "maximum": 0.25, "description": "身体俯仰 rad"},
+                "roll": {"type": "number", "minimum": -0.25, "maximum": 0.25, "description": "身体侧倾 rad"},
+                "seconds": {"type": "number", "minimum": 0.1, "maximum": 1.5, "description": "持续秒数"}
+            }),
+            vec!["z", "pitch", "roll", "seconds"],
+        ));
+
+        tools.push(make_tool(
+            "mouth_pose",
+            "只控制嘴巴开度，不会发声（当用户说张嘴、闭嘴时调用）。",
+            json!({
+                "open": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "0=闭嘴 到 1=最大张嘴"}
+            }),
+            vec!["open"],
+        ));
+
+        let ranges = self.head_ranges(head_rad);
+        if !ranges.is_empty() {
+            let mut props = serde_json::Map::new();
+            for (axis, (lo, hi)) in &ranges {
+                let desc = match axis.as_str() {
+                    "neck_pitch" => "脖子俯仰（rad）",
+                    "head_pitch" => "头部俯仰（rad）：负数抬头、正数低头",
+                    "head_yaw" => "转头（rad）：正数向鸭子自身左侧、负数向右侧",
+                    "head_roll" => "左右歪头（rad）",
+                    _ => "头部轴（rad）",
+                };
+                props.insert(
+                    axis.clone(),
+                    json!({
+                        "type": "number",
+                        "minimum": lo,
+                        "maximum": hi,
+                        "description": desc
+                    }),
+                );
+            }
+            tools.push(make_tool(
+                "head_pose",
+                "设置头和脖子目标角度（弧度）；未给的轴归零。用于抬头、低头、向左看、向右看、歪头、头回正等明确姿态指令。",
+                Value::Object(props),
+                vec![],
+            ));
+            tools.push(make_tool(
+                "head_expression",
+                "简短头部手势（左歪头/右歪头/回正）；点头和摇头优先使用 express_emotion。",
+                json!({
+                    "gesture": {
+                        "type": "string",
+                        "enum": ["nod", "shake", "tilt_left", "tilt_right", "neutral"]
+                    }
+                }),
+                vec!["gesture"],
+            ));
+        }
+
+        if allow_voice_enable {
+            tools.push(make_tool(
+                "enable_robot",
+                "让小鸭脱离手柄完成上力、回 HOME 并开启平衡运动策略（使能）。仅当用户明确发出指令要求使能、上力、回HOME、站稳准备运动时调用；若用户只是提问或闲聊（如“它还没使能吗”“现在没使能”），严禁调用。",
+                json!({}),
+                vec![],
+            ));
+        }
+
+        tools.push(make_tool(
+            "relax_robot",
+            "立刻切断小鸭舵机力矩并卸力进入安全软态（当用户明确说卸力、取消使能、关闭使能、放松休息、断开力矩时调用）。",
+            json!({}),
+            vec![],
+        ));
+
+        tools.push(make_tool(
+            "stay_silent",
+            "当用户只是无关闲聊、背景噪音、自言自语或未发出查机票/控制小鸭动作的指令时调用，保持安静不做任何动作。",
+            json!({}),
+            vec![],
+        ));
+
+        tools
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RobotReadiness {
+    pub connected: bool,
+    pub motion_ready: bool,
+    pub blockers: Vec<String>,
+    pub mode: String,
+    pub phase: String,
+    pub homed: bool,
+    pub policy_enabled: bool,
+    pub torque_confirmed: bool,
+    pub imu_ready: bool,
+    pub sitting: Option<bool>,
+    pub active_model: Option<String>,
+    pub battery_percent: Option<f64>,
+    pub cpu_temp_c: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionExecutionRecord {
+    pub tool: String,
+    pub arguments: Value,
+    pub accepted: bool,
+    pub status: String,
+    pub message: String,
+    pub audible: bool,
+}
+
+fn check_num(args: &Value, key: &str, lo: f64, hi: f64) -> Result<f64, RobotError> {
+    let val = args
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| RobotError::Denied(format!("缺少数字参数 {key}")))?;
+    if !val.is_finite() || val < lo || val > hi {
+        return Err(RobotError::Denied(format!("{key} 必须为 {lo}～{hi} 的数字")));
+    }
+    Ok(val)
+}
+
+fn optional_num(args: &Value, key: &str, lo: f64, hi: f64) -> Result<f64, RobotError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(0.0),
+        Some(v) => {
+            let num = v
+                .as_f64()
+                .ok_or_else(|| RobotError::Denied(format!("{key} 必须为数字")))?;
+            if !num.is_finite() || num < lo || num > hi {
+                return Err(RobotError::Denied(format!("{key} 必须为 {lo}～{hi} 的数字")));
+            }
+            Ok(num)
+        }
+    }
+}
+
+pub struct RobotActionGate {
+    config: RobotConfig,
+    rpc: Arc<dyn RobotRpc>,
+    catalog: RwLock<RobotCatalog>,
+    action_lock: Mutex<()>,
+}
+
+impl RobotActionGate {
+    pub fn new(config: RobotConfig) -> Self {
+        let rpc: Arc<dyn RobotRpc> = Arc::new(UnixRobotRpc::new(&config.socket_path));
+        Self::with_rpc(config, rpc)
+    }
+
+    pub fn with_rpc(config: RobotConfig, rpc: Arc<dyn RobotRpc>) -> Self {
+        Self {
+            config,
+            rpc,
+            catalog: RwLock::new(RobotCatalog::default()),
+            action_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn config(&self) -> &RobotConfig {
+        &self.config
+    }
+
+    pub fn catalog(&self) -> RobotCatalog {
+        self.catalog.read().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    pub fn head_rad(&self) -> f64 {
+        if let Ok(raw) = fs::read_to_string(&self.config.padd_settings_path)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(r) = v
+                .get("settings")
+                .and_then(|s| s.get("head_rad"))
+                .and_then(|x| x.as_f64())
+            && r.is_finite()
+            && r >= 0.5
+        {
+            return r;
+        }
+        self.config.head_rad
+    }
+
+    pub async fn refresh_catalog(&self) -> Result<RobotCatalog, RobotError> {
+        let report = self.rpc.call("robot.skills", json!({})).await?;
+        let parsed = RobotCatalog::from_robot_skills_report(&report)?;
+        info!(
+            "已加载 robotd 动作清单: {} 项官方表情, {} 项身体技能, {} 个头部轴",
+            parsed.expressions.len(),
+            parsed.skills.len(),
+            parsed.head_limits.len()
+        );
+        if let Ok(mut w) = self.catalog.write() {
+            *w = parsed.clone();
+        }
+        Ok(parsed)
+    }
+
+    pub async fn readiness(&self) -> RobotReadiness {
+        let bus = match self.rpc.call("robot.busStatus", json!({})).await {
+            Ok(v) => v,
+            Err(e) => {
+                return RobotReadiness {
+                    connected: false,
+                    motion_ready: false,
+                    blockers: vec![format!("robotd 未连接：{e}")],
+                    ..Default::default()
+                };
+            }
+        };
+        let policies = self.rpc.call("robot.policies", json!({})).await.ok();
+        let health = self.rpc.call("robot.health", json!({})).await.ok();
+
+        let native = bus.get("native").cloned().unwrap_or(Value::Null);
+        let fresh = bus
+            .get("fresh_sample")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mode = bus
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_owned();
+        let phase = bus
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_owned();
+        let homed = bus.get("homed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let policy_enabled = bus
+            .get("policy_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let torque_confirmed = native
+            .get("torque_state_confirmed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let imu_ready = native
+            .get("imu_ready")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let torque_off_pending = bus
+            .get("torque_off_pending")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let active_model = bus
+            .get("active_model")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let sitting = policies
+            .as_ref()
+            .and_then(|p| p.get("sitting"))
+            .and_then(|v| v.as_bool());
+        let battery_percent = health
+            .as_ref()
+            .and_then(|h| h.get("battery"))
+            .and_then(|b| b.get("percent"))
+            .and_then(|v| v.as_f64());
+        let cpu_temp_c = health
+            .as_ref()
+            .and_then(|h| h.get("cpu_temp_c"))
+            .and_then(|v| v.as_f64());
+
+        let mut blockers = Vec::new();
+        if !fresh {
+            blockers.push("实时反馈未就绪".into());
+        }
+        if mode != "motion" {
+            blockers.push(format!("当前模式不是运动模式：{mode}"));
+        }
+        if phase != "control" {
+            blockers.push(format!("控制阶段尚未就绪：{phase}"));
+        }
+        if !homed {
+            blockers.push("尚未回 HOME".into());
+        }
+        if !policy_enabled {
+            blockers.push("运动策略未启用".into());
+        }
+        if !torque_confirmed {
+            blockers.push("舵机力矩未使能".into());
+        }
+        if !imu_ready {
+            blockers.push("IMU 未就绪".into());
+        }
+        if torque_off_pending {
+            blockers.push("正在等待卸力".into());
+        }
+
+        RobotReadiness {
+            connected: true,
+            motion_ready: blockers.is_empty(),
+            blockers,
+            mode,
+            phase,
+            homed,
+            policy_enabled,
+            torque_confirmed,
+            imu_ready,
+            sitting,
+            active_model,
+            battery_percent,
+            cpu_temp_c,
+        }
+    }
+
+    pub fn is_tool_audible(&self, tool: &str, args: &Value) -> bool {
+        if self.config.mute_expressions {
+            return false;
+        }
+        if tool == "express_emotion" {
+            return true;
+        }
+        if tool == "head_expression"
+            && let Some(g) = args.get("gesture").and_then(|v| v.as_str())
+            && matches!(g, "nod" | "shake")
+        {
+            return true;
+        }
+        false
+    }
+
+    async fn send_checked(&self, method: &str, params: Value) -> Result<Value, RobotError> {
+        let res = self.rpc.call(method, params).await?;
+        if res.get("accepted").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(res);
+        }
+        let reason = res
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("robotd 拒绝了本次动作请求");
+        Err(RobotError::Denied(reason.to_owned()))
+    }
+
+    async fn require_ready(&self) -> Result<RobotReadiness, RobotError> {
+        let state = self.readiness().await;
+        if !state.connected {
+            return Err(RobotError::Denied(
+                state
+                    .blockers
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "robotd 未连接".into()),
+            ));
+        }
+        if !state.motion_ready {
+            return Err(RobotError::Denied(format!(
+                "机器人尚未就绪：{}",
+                state.blockers.join("；")
+            )));
+        }
+        Ok(state)
+    }
+
+    async fn acquire_lease_if_enabled(&self) -> Result<Option<PaddInputLease>, RobotError> {
+        if !self.config.padd_lease_enabled {
+            return Ok(None);
+        }
+        let lease = PaddInputLease::acquire(
+            PathBuf::from(&self.config.padd_input_dir),
+            PathBuf::from(&self.config.padd_settings_path),
+        )
+        .await?;
+        Ok(Some(lease))
+    }
+
+    async fn run_expression(
+        &self,
+        name: &str,
+        lease: &Option<PaddInputLease>,
+    ) -> Result<ActionExecutionRecord, RobotError> {
+        let catalog = self.catalog();
+        let row = catalog
+            .expressions
+            .iter()
+            .find(|e| e.name == name)
+            .cloned()
+            .ok_or_else(|| RobotError::Denied(format!("未知的官方表情：{name}")))?;
+
+        let silent = row.silent || self.config.mute_expressions;
+        let skill = if silent { &row.silent_skill } else { &row.skill };
+        let receipt = self.send_checked("robot.do", json!({ "skill": skill })).await?;
+        let req_id = receipt
+            .get("request_id")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| RobotError::Denied("表情请求未返回 request_id".into()))?;
+
+        let deadline = Instant::now() + Duration::from_secs_f64(row.seconds + 2.5);
+        while Instant::now() < deadline {
+            if let Some(l) = lease
+                && let Err(e) = l.ensure_current()
+            {
+                let _ = self
+                    .rpc
+                    .call("robot.do", json!({ "skill": format!("emotion_cancel_{req_id}") }))
+                    .await;
+                return Err(e);
+            }
+            if let Ok(status) = self
+                .rpc
+                .call("robot.do", json!({ "skill": "emotion_status" }))
+                .await
+            {
+                if status.get("request_id").and_then(|v| v.as_u64()) != Some(req_id) {
+                    return Err(RobotError::Denied("表情已被其他请求取代".into()));
+                }
+                match status.get("phase").and_then(|v| v.as_str()).unwrap_or("") {
+                    "completed" => {
+                        return Ok(ActionExecutionRecord {
+                            tool: "express_emotion".into(),
+                            arguments: json!({ "emotion": name }),
+                            accepted: true,
+                            status: "completed".into(),
+                            message: format!("已播放官方表情：{}", row.label),
+                            audible: !silent,
+                        });
+                    }
+                    "cancelled" => {
+                        return Err(RobotError::Denied(
+                            "原生表情已取消，请检查手柄或机身姿态".into(),
+                        ));
+                    }
+                    "pending" | "playing" => {}
+                    other => {
+                        return Err(RobotError::Denied(format!("原生表情状态无效：{other}")));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let _ = self
+            .rpc
+            .call("robot.do", json!({ "skill": format!("emotion_cancel_{req_id}") }))
+            .await;
+        Err(RobotError::Denied("等待官方表情播放完成超时".into()))
+    }
+
+    async fn run_model_skill(
+        &self,
+        skill_name: &str,
+        expected_label: Option<&str>,
+        lease: &Option<PaddInputLease>,
+    ) -> Result<ActionExecutionRecord, RobotError> {
+        let catalog = self.catalog();
+        let entry = catalog
+            .skills
+            .iter()
+            .find(|s| s.name == skill_name)
+            .cloned()
+            .ok_or_else(|| RobotError::Denied(format!("未安装这个身体技能：{skill_name}")))?;
+
+        let _receipt = self
+            .send_checked("robot.do", json!({ "skill": skill_name }))
+            .await?;
+
+        let target = expected_label.unwrap_or(skill_name);
+        let mut saw_running = false;
+        let begin = Instant::now();
+        let deadline = begin + Duration::from_secs_f64(entry.timeout_s);
+        while Instant::now() < deadline {
+            if let Some(l) = lease {
+                l.ensure_current()?;
+            }
+            let st = self.readiness().await;
+            if !st.motion_ready {
+                return Err(RobotError::Denied(format!(
+                    "动作中断：{}",
+                    st.blockers.join("；")
+                )));
+            }
+            let active = st.active_model.as_deref().unwrap_or("");
+            if active == target || active.starts_with(&format!("{target}:")) {
+                saw_running = true;
+            } else if saw_running && matches!(active, "" | "walk" | "stand" | "sit") {
+                return Ok(ActionExecutionRecord {
+                    tool: "perform_skill".into(),
+                    arguments: json!({ "skill": skill_name }),
+                    accepted: true,
+                    status: "completed".into(),
+                    message: format!("已完成动作：{skill_name}"),
+                    audible: false,
+                });
+            }
+            if !saw_running && begin.elapsed() >= Duration::from_secs_f64(entry.duration_s + 1.0) {
+                return Ok(ActionExecutionRecord {
+                    tool: "perform_skill".into(),
+                    arguments: json!({ "skill": skill_name }),
+                    accepted: true,
+                    status: "accepted".into(),
+                    message: format!("已触发动作：{skill_name}"),
+                    audible: false,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        Ok(ActionExecutionRecord {
+            tool: "perform_skill".into(),
+            arguments: json!({ "skill": skill_name }),
+            accepted: true,
+            status: "completed_timeout_bounded".into(),
+            message: format!("已执行动作：{skill_name}"),
+            audible: false,
+        })
+    }
+
+    /// Execute one AI/HTTP robot tool under full safety gate & `padd` input lease.
+    pub async fn execute_tool(
+        &self,
+        tool: &str,
+        args: &Value,
+    ) -> Result<ActionExecutionRecord, RobotError> {
+        if tool == "stay_silent" {
+            return Ok(ActionExecutionRecord {
+                tool: "stay_silent".into(),
+                arguments: json!({}),
+                accepted: true,
+                status: "silence_no_action".into(),
+                message: "保持安静".into(),
+                audible: false,
+            });
+        }
+
+        let _lock = self
+            .action_lock
+            .try_lock()
+            .map_err(|_| RobotError::Denied("已有动作正在执行中，本次不排队".into()))?;
+
+        // Ensure catalog is populated at least once.
+        if self.catalog().is_empty() {
+            let _ = self.refresh_catalog().await;
+        }
+
+        let state = self.require_ready().await?;
+        let mut lease = self.acquire_lease_if_enabled().await?;
+
+        let result = async {
+            match tool {
+                "express_emotion" => {
+                    let name = args
+                        .get("emotion")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| RobotError::Denied("缺少 emotion 参数".into()))?;
+                    self.run_expression(name, &lease).await
+                }
+                "perform_skill" => {
+                    let skill = args
+                        .get("skill")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| RobotError::Denied("缺少 skill 参数".into()))?;
+                    if skill == "sit_toggle" {
+                        let sitting = state.sitting.ok_or_else(|| {
+                            RobotError::Denied("未确认当前坐姿，拒绝盲目切换起坐".into())
+                        })?;
+                        if sitting {
+                            self.run_model_skill("sit_toggle", Some("rise"), &lease)
+                                .await
+                        } else {
+                            self.send_checked("robot.do", json!({ "skill": "sit_toggle" }))
+                                .await?;
+                            Ok(ActionExecutionRecord {
+                                tool: "perform_skill".into(),
+                                arguments: json!({ "skill": "sit_toggle" }),
+                                accepted: true,
+                                status: "sit_mode_entered".into(),
+                                message: "已切换至坐姿".into(),
+                                audible: false,
+                            })
+                        }
+                    } else {
+                        self.run_model_skill(skill, None, &lease).await
+                    }
+                }
+                "sit_down" | "stand_up" => {
+                    let target_sit = tool == "sit_down";
+                    let sitting = state.sitting.ok_or_else(|| {
+                        RobotError::Denied("未确认当前坐姿，拒绝盲目切换起坐".into())
+                    })?;
+                    if !target_sit {
+                        // Clear persistent head offset before rising.
+                        let _ = self
+                            .send_checked(
+                                "robot.head",
+                                json!({ "neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": 0.0 }),
+                            )
+                            .await;
+                    }
+                    if sitting == target_sit {
+                        return Ok(ActionExecutionRecord {
+                            tool: tool.into(),
+                            arguments: json!({}),
+                            accepted: true,
+                            status: "already_target".into(),
+                            message: if target_sit {
+                                "当前已经是坐姿".into()
+                            } else {
+                                "当前已经站立，头部已回正".into()
+                            },
+                            audible: false,
+                        });
+                    }
+                    if target_sit {
+                        self.send_checked("robot.do", json!({ "skill": "sit_toggle" }))
+                            .await?;
+                        Ok(ActionExecutionRecord {
+                            tool: tool.into(),
+                            arguments: json!({}),
+                            accepted: true,
+                            status: "sit_mode_entered".into(),
+                            message: "已坐下".into(),
+                            audible: false,
+                        })
+                    } else {
+                        let mut rec = self
+                            .run_model_skill("sit_toggle", Some("rise"), &lease)
+                            .await?;
+                        rec.tool = "stand_up".into();
+                        rec.message = "已站起".into();
+                        Ok(rec)
+                    }
+                }
+                "walk_short" => {
+                    let vx = check_num(args, "vx", -0.3, 0.3)?;
+                    let vy = check_num(args, "vy", -0.2, 0.2)?;
+                    let vyaw = check_num(args, "vyaw", -1.5, 1.5)?;
+                    let seconds = check_num(args, "seconds", 0.1, 3.0)?;
+                    let until = Instant::now() + Duration::from_secs_f64(seconds);
+                    let mut walk_err: Option<RobotError> = None;
+                    while Instant::now() < until {
+                        if let Some(l) = &lease
+                            && let Err(e) = l.ensure_current()
+                        {
+                            walk_err = Some(e);
+                            break;
+                        }
+                        if let Err(e) = self
+                            .send_checked(
+                                "robot.move",
+                                json!({ "vx": vx, "vy": vy, "vyaw": vyaw }),
+                            )
+                            .await
+                        {
+                            walk_err = Some(e);
+                            break;
+                        }
+                        let rem = until.saturating_duration_since(Instant::now());
+                        tokio::time::sleep(rem.min(Duration::from_millis(75))).await;
+                    }
+                    let _ = self
+                        .rpc
+                        .call("robot.move", json!({ "vx": 0.0, "vy": 0.0, "vyaw": 0.0 }))
+                        .await;
+                    if let Some(e) = walk_err {
+                        return Err(e);
+                    }
+                    Ok(ActionExecutionRecord {
+                        tool: "walk_short".into(),
+                        arguments: json!({ "vx": vx, "vy": vy, "vyaw": vyaw, "seconds": seconds }),
+                        accepted: true,
+                        status: "completed".into(),
+                        message: format!("已完成短距离移动 ({seconds:.1}s)"),
+                        audible: false,
+                    })
+                }
+                "stop_moving" => {
+                    self.send_checked("robot.move", json!({ "vx": 0.0, "vy": 0.0, "vyaw": 0.0 }))
+                        .await?;
+                    Ok(ActionExecutionRecord {
+                        tool: "stop_moving".into(),
+                        arguments: json!({}),
+                        accepted: true,
+                        status: "stopped".into(),
+                        message: "已停止移动".into(),
+                        audible: false,
+                    })
+                }
+                "head_pose" => {
+                    let ranges = self.catalog().head_ranges(self.head_rad());
+                    if ranges.is_empty() {
+                        return Err(RobotError::Denied("尚未读取到头部各轴范围".into()));
+                    }
+                    let mut params = serde_json::Map::new();
+                    for &axis in HEAD_KEYS {
+                        let &(lo, hi) = ranges
+                            .get(axis)
+                            .ok_or_else(|| RobotError::Denied(format!("缺少轴范围：{axis}")))?;
+                        let val = optional_num(args, axis, lo, hi)?;
+                        params.insert(axis.to_owned(), json!(val));
+                    }
+                    self.send_checked("robot.head", Value::Object(params.clone()))
+                        .await?;
+                    Ok(ActionExecutionRecord {
+                        tool: "head_pose".into(),
+                        arguments: Value::Object(params),
+                        accepted: true,
+                        status: "head_intents_sent".into(),
+                        message: "已调整头部姿态".into(),
+                        audible: false,
+                    })
+                }
+                "head_expression" => {
+                    let gesture = args
+                        .get("gesture")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| RobotError::Denied("缺少 gesture 参数".into()))?;
+                    let catalog = self.catalog();
+                    if matches!(gesture, "nod" | "shake") && !catalog.expressions.is_empty() {
+                        let emo = if gesture == "nod" { "yes" } else { "no" };
+                        return self.run_expression(emo, &lease).await;
+                    }
+                    let ranges = catalog.head_ranges(self.head_rad());
+                    let roll_lo = ranges.get("head_roll").map(|r| r.0).unwrap_or(-0.4);
+                    let roll_hi = ranges.get("head_roll").map(|r| r.1).unwrap_or(0.4);
+                    let pose = match gesture {
+                        "tilt_left" => {
+                            json!({ "neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": roll_lo * 0.65 })
+                        }
+                        "tilt_right" => {
+                            json!({ "neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": roll_hi * 0.65 })
+                        }
+                        "neutral" => {
+                            json!({ "neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": 0.0 })
+                        }
+                        other => return Err(RobotError::Denied(format!("不支持的头部手势：{other}"))),
+                    };
+                    self.send_checked("robot.head", pose).await?;
+                    Ok(ActionExecutionRecord {
+                        tool: "head_expression".into(),
+                        arguments: json!({ "gesture": gesture }),
+                        accepted: true,
+                        status: "head_intents_sent".into(),
+                        message: format!("已执行头部手势：{gesture}"),
+                        audible: false,
+                    })
+                }
+                "body_pose" => {
+                    let z = check_num(args, "z", -0.025, 0.01)?;
+                    let pitch = check_num(args, "pitch", -0.25, 0.25)?;
+                    let roll = check_num(args, "roll", -0.25, 0.25)?;
+                    let seconds = check_num(args, "seconds", 0.1, 1.5)?;
+                    self.send_checked(
+                        "robot.pose",
+                        json!({ "z": z, "pitch": pitch, "roll": roll, "active": true }),
+                    )
+                    .await?;
+                    tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+                    let _ = self
+                        .rpc
+                        .call("robot.pose", json!({ "active": false }))
+                        .await;
+                    Ok(ActionExecutionRecord {
+                        tool: "body_pose".into(),
+                        arguments: json!({ "z": z, "pitch": pitch, "roll": roll, "seconds": seconds }),
+                        accepted: true,
+                        status: "completed".into(),
+                        message: "已完成身体姿态调整".into(),
+                        audible: false,
+                    })
+                }
+                "mouth_pose" => {
+                    let open = check_num(args, "open", 0.0, 1.0)?;
+                    self.send_checked("robot.mouth", json!({ "open": open }))
+                        .await?;
+                    Ok(ActionExecutionRecord {
+                        tool: "mouth_pose".into(),
+                        arguments: json!({ "open": open }),
+                        accepted: true,
+                        status: "mouth_intent_sent".into(),
+                        message: format!("已调整嘴巴开度 ({open:.2})"),
+                        audible: false,
+                    })
+                }
+                other => Err(RobotError::Denied(format!("不支持的机器人动作工具：{other}"))),
+            }
+        }
+        .await;
+
+        if let Some(l) = lease.as_mut() {
+            l.release().await;
+        }
+        match &result {
+            Ok(rec) => info!("robotd 动作完成: {} -> {}", rec.tool, rec.message),
+            Err(e) => warn!("robotd 动作被拦截/失败 ({tool}): {e}"),
+        }
+        debug!("robotd tool={tool} done");
+        result
+    }
+
+    /// Explicit operator-only emergency torque-off (`robot.relax`).
+    pub async fn operator_relax(&self) -> Result<Value, RobotError> {
+        warn!("收到卸力指令 (robot.relax)");
+        self.rpc.call("robot.relax", json!({})).await
+    }
+
+    /// Explicit operator-only single-step Start/HOME (`robot.init`).
+    pub async fn operator_home(&self) -> Result<Value, RobotError> {
+        info!("收到回 HOME 指令 (robot.init)");
+        self.rpc.call("robot.init", json!({})).await
+    }
+
+    /// Full gamepad-free two-step enable sequence matching physical Start x2:
+    /// 1) `robot.init` (torque on + 2s HOME ramp) -> wait until `homed && torque_confirmed`
+    /// 2) `robot.enable({"on": true})` (enable walking/balance policy) -> wait until `motion_ready`.
+    pub async fn enable_motion(&self) -> Result<ActionExecutionRecord, RobotError> {
+        let _lock = self
+            .action_lock
+            .try_lock()
+            .map_err(|_| RobotError::Denied("已有动作正在执行中，请稍后再试".into()))?;
+
+        let state = self.readiness().await;
+        if !state.connected {
+            return Err(RobotError::Transport(
+                state
+                    .blockers
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "robotd 未连接".into()),
+            ));
+        }
+        if state.mode != "motion" {
+            return Err(RobotError::Denied(format!(
+                "当前模式不是运动模式（{}），拒绝使能",
+                state.mode
+            )));
+        }
+        if state.phase != "control" {
+            return Err(RobotError::Denied(format!(
+                "控制阶段尚未就绪（{}），拒绝使能",
+                state.phase
+            )));
+        }
+        if !state.imu_ready {
+            return Err(RobotError::Denied("IMU 未就绪，拒绝使能".into()));
+        }
+        if state.motion_ready {
+            return Ok(ActionExecutionRecord {
+                tool: "enable_robot".into(),
+                arguments: json!({}),
+                accepted: true,
+                status: "already_enabled".into(),
+                message: "机器人已处于使能就绪状态".into(),
+                audible: false,
+            });
+        }
+
+        // Step 1: torque on + smooth HOME ramp (2s)
+        if !state.homed || !state.torque_confirmed {
+            info!("执行使能第 1/2 步：robot.init（舵机上力并缓起归位 HOME）");
+            let reply = self.rpc.call("robot.init", json!({})).await?;
+            if reply.get("accepted").and_then(|v| v.as_bool()) == Some(false) {
+                let reason = reply
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("robot.init 被拒绝");
+                return Err(RobotError::Denied(reason.to_owned()));
+            }
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut homed_ok = false;
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let st = self.readiness().await;
+                if !st.connected || st.mode != "motion" {
+                    return Err(RobotError::Denied("回 HOME 过程中运动服务状态异常".into()));
+                }
+                if st.homed && st.torque_confirmed {
+                    homed_ok = true;
+                    break;
+                }
+            }
+            if !homed_ok {
+                return Err(RobotError::Denied(
+                    "等待回 HOME 与力矩确认超时，请检查小鸭姿态后重试".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        // Step 2: enable balance / walking policy
+        let mid = self.readiness().await;
+        if !mid.policy_enabled {
+            info!("执行使能第 2/2 步：robot.enable(on=true)（开启运动控制策略）");
+            let reply = self
+                .rpc
+                .call("robot.enable", json!({ "on": true }))
+                .await?;
+            if reply.get("accepted").and_then(|v| v.as_bool()) == Some(false) {
+                let reason = reply
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("robot.enable 被拒绝");
+                return Err(RobotError::Denied(reason.to_owned()));
+            }
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut ready_ok = false;
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let st = self.readiness().await;
+                if st.motion_ready {
+                    ready_ok = true;
+                    break;
+                }
+            }
+            if !ready_ok {
+                return Err(RobotError::Denied(
+                    "已完成回 HOME，但等待运动策略就绪超时".into(),
+                ));
+            }
+        }
+
+        info!("robotd 两步使能完成：homed=true, torque=on, policy_enabled=true");
+        Ok(ActionExecutionRecord {
+            tool: "enable_robot".into(),
+            arguments: json!({}),
+            accepted: true,
+            status: "enabled".into(),
+            message: "已完成上力归位并启用运动策略".into(),
+            audible: false,
+        })
+    }
+
+    /// Immediate torque-off (`robot.relax`), intentionally bypassing `action_lock` for safety.
+    pub async fn relax_motion(&self) -> Result<ActionExecutionRecord, RobotError> {
+        warn!("执行急停卸力：robot.relax");
+        let reply = self.rpc.call("robot.relax", json!({})).await?;
+        if reply.get("accepted").and_then(|v| v.as_bool()) == Some(false) {
+            let reason = reply
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("robot.relax 被拒绝");
+            return Err(RobotError::Denied(reason.to_owned()));
+        }
+        Ok(ActionExecutionRecord {
+            tool: "relax_robot".into(),
+            arguments: json!({}),
+            accepted: true,
+            status: "relaxed".into(),
+            message: "已切断舵机力矩并卸力".into(),
+            audible: false,
+        })
+    }
+}
+
+/// Hard anti-hallucination guard for voice-triggered `enable_robot`.
+/// Even if an LLM proposes `enable_robot`, the raw transcript MUST contain an explicit
+/// power/enable command keyword and MUST NOT contain a negation/relax phrase.
+pub fn match_voice_enable_phrase(transcript: &str) -> bool {
+    let lower = transcript.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const FORBIDDEN: &[&str] = &[
+        "取消使能",
+        "关闭使能",
+        "停止使能",
+        "解除使能",
+        "退出使能",
+        "不要使能",
+        "别使能",
+        "不使能",
+        "去使能",
+        "失能",
+        "卸力",
+        "断电",
+        "断力",
+        "关机",
+        "还没使能",
+        "没有使能",
+        "未使能",
+        "怎么使能",
+        "能不能",
+        "可以吗",
+        "吗",
+    ];
+    if FORBIDDEN.iter().any(|bad| lower.contains(bad)) {
+        return false;
+    }
+    const ALLOWED: &[&str] = &[
+        "使能",
+        "上力",
+        "上电",
+        "回home",
+        "回 home",
+        "回零",
+        "归位",
+        "开机",
+        "开始运动",
+        "启动运动",
+        "开启运动",
+        "打开动力",
+        "激活小鸭",
+        "启动小鸭",
+        "小鸭启动",
+        "小鸭上班",
+        "开始干活",
+        "准备干活",
+        "站稳准备",
+    ];
+    ALLOWED.iter().any(|kw| lower.contains(kw))
+}
+
+/// Immediate 0ms emergency voice relax check for crisp short stop/relax commands.
+pub fn match_instant_relax_phrase(transcript: &str) -> bool {
+    let cleaned = transcript
+        .trim()
+        .trim_end_matches(['。', '！', '!', '.', '，', ','])
+        .trim();
+    if cleaned.is_empty() || cleaned.chars().count() > 14 {
+        return false;
+    }
+    const INSTANT_RELAX: &[&str] = &[
+        "卸力",
+        "小鸭卸力",
+        "立即卸力",
+        "马上卸力",
+        "急停卸力",
+        "取消使能",
+        "关闭使能",
+        "停止使能",
+        "解除使能",
+        "小鸭取消使能",
+        "断开力矩",
+        "关闭力矩",
+        "小鸭休息",
+        "小鸭下班",
+        "小鸭放松",
+    ];
+    INSTANT_RELAX.iter().any(|p| cleaned.contains(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    struct FakeRobotRpc {
+        ready: bool,
+        sitting: bool,
+        calls: StdMutex<Vec<(String, Value)>>,
+    }
+
+    impl FakeRobotRpc {
+        fn new(ready: bool, sitting: bool) -> Self {
+            Self {
+                ready,
+                sitting,
+                calls: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RobotRpc for FakeRobotRpc {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, RobotError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            match method {
+                "robot.skills" => Ok(json!({
+                    "built_in": ["ground_pick", "sit_toggle"],
+                    "skills": [
+                        {"name": "roulade", "duration": 3.0, "unwind_s": 0.0},
+                        {"name": "kick_left", "duration": 0.5, "unwind_s": 0.0}
+                    ],
+                    "expressions": [
+                        {"name": "yes", "label": "点头", "meaning": "肯定", "skill": "emotion_yes", "silent_skill": "emotion_silent_yes", "silent": false, "seconds": 1.5, "stays_seated": false},
+                        {"name": "no", "label": "摇头", "meaning": "否认", "skill": "emotion_no", "silent_skill": "emotion_silent_no", "silent": false, "seconds": 1.8, "stays_seated": false}
+                    ],
+                    "head_limits": {
+                        "kind": "model_reference",
+                        "unit": "rad",
+                        "axes": {
+                            "neck_pitch": {"min": -1.57, "max": 1.04},
+                            "head_pitch": {"min": -1.57, "max": 1.57},
+                            "head_yaw": {"min": -2.96, "max": 2.96},
+                            "head_roll": {"min": -0.43, "max": 0.43}
+                        }
+                    }
+                })),
+                "robot.busStatus" => Ok(json!({
+                    "fresh_sample": true,
+                    "mode": "motion",
+                    "phase": "control",
+                    "homed": self.ready,
+                    "policy_enabled": self.ready,
+                    "torque_off_pending": false,
+                    "active_model": "walk",
+                    "native": {
+                        "torque_state_confirmed": self.ready,
+                        "imu_ready": true
+                    }
+                })),
+                "robot.policies" => Ok(json!({ "sitting": self.sitting })),
+                "robot.health" => Ok(json!({ "battery": {"percent": 80.0}, "cpu_temp_c": 52.0 })),
+                "robot.do" => {
+                    let skill = params.get("skill").and_then(|v| v.as_str()).unwrap_or("");
+                    if skill == "emotion_status" {
+                        Ok(json!({ "request_id": 7, "phase": "completed" }))
+                    } else if skill.starts_with("emotion_") {
+                        Ok(json!({ "accepted": true, "request_id": 7 }))
+                    } else {
+                        Ok(json!({ "accepted": true }))
+                    }
+                }
+                _ => Ok(json!({ "accepted": true })),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_action_gate_blocks_when_not_homed() {
+        let cfg = RobotConfig {
+            padd_lease_enabled: false,
+            ..Default::default()
+        };
+        let rpc = Arc::new(FakeRobotRpc::new(false, false));
+        let gate = RobotActionGate::with_rpc(cfg, rpc);
+        gate.refresh_catalog().await.unwrap();
+
+        let err = gate
+            .execute_tool("express_emotion", &json!({"emotion": "yes"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("尚未回 HOME"));
+    }
+
+    #[tokio::test]
+    async fn test_action_gate_executes_emotion_walk_and_clamps_bounds() {
+        let cfg = RobotConfig {
+            padd_lease_enabled: false,
+            ..Default::default()
+        };
+        let rpc = Arc::new(FakeRobotRpc::new(true, false));
+        let gate = RobotActionGate::with_rpc(cfg, rpc.clone());
+        let cat = gate.refresh_catalog().await.unwrap();
+
+        let tools = cat.to_openai_tools(2.5, true, true);
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        for expected in [
+            "scan_ticket",
+            "express_emotion",
+            "perform_skill",
+            "sit_down",
+            "stand_up",
+            "walk_short",
+            "head_pose",
+            "enable_robot",
+            "relax_robot",
+            "stay_silent",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+
+        let rec = gate
+            .execute_tool("express_emotion", &json!({"emotion": "yes"}))
+            .await
+            .unwrap();
+        assert!(rec.accepted);
+        assert_eq!(rec.status, "completed");
+        assert!(rec.audible);
+
+        let walk = gate
+            .execute_tool(
+                "walk_short",
+                &json!({"vx": 0.15, "vy": 0.0, "vyaw": 0.0, "seconds": 0.15}),
+            )
+            .await
+            .unwrap();
+        assert!(walk.accepted);
+        {
+            let calls = rpc.calls.lock().unwrap();
+            // Last robot.move must be zero stop command
+            let last_move = calls
+                .iter()
+                .rev()
+                .find(|(m, _)| m == "robot.move")
+                .unwrap();
+            assert_eq!(last_move.1, json!({"vx": 0.0, "vy": 0.0, "vyaw": 0.0}));
+        }
+
+        // Out-of-range walk speed must be rejected
+        assert!(
+            gate.execute_tool(
+                "walk_short",
+                &json!({"vx": 2.0, "vy": 0.0, "vyaw": 0.0, "seconds": 0.5})
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_voice_enable_and_relax_phrase_guards() {
+        for ok in [
+            "小鸭使能",
+            "小鸭开机",
+            "小鸭启动",
+            "开始干活",
+            "帮我上力",
+            "回HOME",
+            "回 home",
+            "开机站好",
+            "启动运动",
+        ] {
+            assert!(match_voice_enable_phrase(ok), "should match enable: {ok}");
+        }
+        for bad in [
+            "",
+            "今天天气不错",
+            "它现在还没有使能",
+            "小鸭还没使能吗",
+            "怎么使能",
+            "取消使能",
+            "关闭使能",
+            "小鸭卸力",
+            "能不能使能",
+        ] {
+            assert!(!match_voice_enable_phrase(bad), "must NOT match enable: {bad}");
+        }
+
+        for relax in ["卸力", "小鸭卸力。", "取消使能", "急停卸力！"] {
+            assert!(match_instant_relax_phrase(relax), "should instant relax: {relax}");
+        }
+        assert!(!match_instant_relax_phrase("小鸭使能"));
+        assert!(!match_instant_relax_phrase("今天天气真不错"));
+    }
+
+    #[tokio::test]
+    async fn test_two_step_enable_motion_and_relax() {
+        struct StatefulRpc {
+            homed: AtomicBool,
+            policy: AtomicBool,
+            calls: StdMutex<Vec<(String, Value)>>,
+        }
+        #[async_trait]
+        impl RobotRpc for StatefulRpc {
+            async fn call(&self, method: &str, params: Value) -> Result<Value, RobotError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((method.to_owned(), params.clone()));
+                match method {
+                    "robot.init" => {
+                        self.homed.store(true, Ordering::SeqCst);
+                        Ok(json!({ "accepted": true }))
+                    }
+                    "robot.enable" => {
+                        let on = params.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                        self.policy.store(on, Ordering::SeqCst);
+                        Ok(json!({ "accepted": true }))
+                    }
+                    "robot.relax" => {
+                        self.homed.store(false, Ordering::SeqCst);
+                        self.policy.store(false, Ordering::SeqCst);
+                        Ok(json!({ "accepted": true }))
+                    }
+                    "robot.busStatus" => {
+                        let homed = self.homed.load(Ordering::SeqCst);
+                        let policy = self.policy.load(Ordering::SeqCst);
+                        Ok(json!({
+                            "fresh_sample": true,
+                            "mode": "motion",
+                            "phase": "control",
+                            "homed": homed,
+                            "policy_enabled": policy,
+                            "torque_off_pending": false,
+                            "active_model": if policy { Value::String("walk".into()) } else { Value::Null },
+                            "native": { "torque_state_confirmed": homed, "imu_ready": true }
+                        }))
+                    }
+                    "robot.policies" => Ok(json!({ "sitting": false })),
+                    "robot.health" => Ok(json!({ "battery": {"percent": 75.0}, "cpu_temp_c": 50.0 })),
+                    _ => Ok(json!({ "accepted": true })),
+                }
+            }
+        }
+
+        let rpc = Arc::new(StatefulRpc {
+            homed: AtomicBool::new(false),
+            policy: AtomicBool::new(false),
+            calls: StdMutex::new(Vec::new()),
+        });
+        let gate = RobotActionGate::with_rpc(
+            RobotConfig {
+                padd_lease_enabled: false,
+                ..Default::default()
+            },
+            rpc.clone(),
+        );
+
+        let rec = gate.enable_motion().await.unwrap();
+        assert_eq!(rec.status, "enabled");
+        assert!(gate.readiness().await.motion_ready);
+
+        let rec2 = gate.enable_motion().await.unwrap();
+        assert_eq!(rec2.status, "already_enabled");
+
+        let rel = gate.relax_motion().await.unwrap();
+        assert_eq!(rel.status, "relaxed");
+        assert!(!gate.readiness().await.motion_ready);
+
+        let methods: Vec<String> = rpc
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        let init_pos = methods.iter().position(|m| m == "robot.init").unwrap();
+        let enable_pos = methods.iter().position(|m| m == "robot.enable").unwrap();
+        let relax_pos = methods.iter().position(|m| m == "robot.relax").unwrap();
+        assert!(init_pos < enable_pos && enable_pos < relax_pos);
+    }
+}
