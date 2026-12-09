@@ -48,6 +48,16 @@ pub struct Keyframe {
     pub frame: MotionFrame,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SyncSpeechSpec {
+    pub text: &'static str,
+    pub delay_ms: u64,
+    pub voice: Option<&'static str>,
+    pub rate: Option<&'static str>,
+    pub pitch: Option<&'static str>,
+    pub volume: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CustomActionSpec {
     pub name: &'static str,
@@ -61,6 +71,8 @@ pub struct CustomActionSpec {
     pub lead_skill: Option<&'static str>,
     /// Optional short Chinese greeting spoken with lip-sync right after the motion completes.
     pub epilogue_speech: Option<&'static str>,
+    /// Optional dramatic line spoken with real-time lip-sync *during* the choreography.
+    pub sync_speech: Option<SyncSpeechSpec>,
 }
 
 pub const CUSTOM_ACTIONS: &[CustomActionSpec] = &[
@@ -74,6 +86,7 @@ pub const CUSTOM_ACTIONS: &[CustomActionSpec] = &[
         uses_move: false,
         lead_skill: Some("ground_pick"),
         epilogue_speech: Some("欢迎光临！"),
+        sync_speech: None,
     },
     CustomActionSpec {
         name: "look_around",
@@ -85,6 +98,7 @@ pub const CUSTOM_ACTIONS: &[CustomActionSpec] = &[
         uses_move: true,
         lead_skill: None,
         epilogue_speech: None,
+        sync_speech: None,
     },
     CustomActionSpec {
         name: "shy",
@@ -96,6 +110,7 @@ pub const CUSTOM_ACTIONS: &[CustomActionSpec] = &[
         uses_move: true,
         lead_skill: None,
         epilogue_speech: None,
+        sync_speech: None,
     },
     CustomActionSpec {
         name: "dance_wiggle",
@@ -107,6 +122,26 @@ pub const CUSTOM_ACTIONS: &[CustomActionSpec] = &[
         uses_move: true,
         lead_skill: None,
         epilogue_speech: None,
+        sync_speech: None,
+    },
+    CustomActionSpec {
+        name: "taunt_come_here",
+        label: "嘲讽·你过来啊",
+        meaning: "沈腾经典「你过来啊」原地嘲讽挑衅：傲娇抬下巴歪头，慢速大角度三连勾头招手，同步浑厚嘲讽男声慢速喊出「哼……来呀！你，过，来，啊！」并实时张嘴对口型",
+        duration_s: 5.20,
+        requires_standing: true,
+        uses_pose: false,
+        uses_move: false,
+        lead_skill: None,
+        epilogue_speech: None,
+        sync_speech: Some(SyncSpeechSpec {
+            text: "哼……来呀！你，过，来，啊！",
+            delay_ms: 250,
+            voice: Some("zh-CN-YunjianNeural"),
+            rate: Some("-30%"),
+            pitch: Some("+6Hz"),
+            volume: Some("+15%"),
+        }),
     },
 ];
 
@@ -474,11 +509,135 @@ fn keyframes_for(name: &str) -> Option<&'static [Keyframe]> {
         Keyframe { at_s: 3.80, frame: ZERO },
     ];
 
+    // Shen Teng "你过来啊！" taunt (planted firmly in place, NO backward walking!):
+    // Slow, exaggerated 3x chin-flick beckons with ~0.45s ramps + 0.30s–0.55s holds so the RL
+    // head/neck servos reach full deflection, paired with real-time lip-synced mocking male speech
+    // ("哼……来呀！你，过，来，啊！" via `zh-CN-YunjianNeural` @ -30% rate, +6Hz pitch).
+    const TAUNT_COME_HERE: &[Keyframe] = &[
+        Keyframe { at_s: 0.0, frame: ZERO },
+        // Beat 1 ("哼……"): smug chin-up lean-back + cocky head tilt & hold
+        Keyframe {
+            at_s: 0.50,
+            frame: MotionFrame {
+                neck_pitch: 0.55,
+                head_pitch: -0.70,
+                head_yaw: -0.25,
+                head_roll: 0.31,
+                ..ZERO
+            },
+        },
+        Keyframe {
+            at_s: 0.90,
+            frame: MotionFrame {
+                neck_pitch: 0.55,
+                head_pitch: -0.70,
+                head_yaw: -0.25,
+                head_roll: 0.31,
+                ..ZERO
+            },
+        },
+        // Beat 2a ("来呀！"): slow forward probe -> dramatic chin-up flick back + hold
+        Keyframe {
+            at_s: 1.35,
+            frame: MotionFrame {
+                neck_pitch: -0.65,
+                head_pitch: 0.25,
+                head_yaw: 0.0,
+                head_roll: 0.18,
+                ..ZERO
+            },
+        },
+        Keyframe {
+            at_s: 1.75,
+            frame: MotionFrame {
+                neck_pitch: 0.92,
+                head_pitch: -1.00,
+                head_yaw: 0.0,
+                head_roll: 0.31,
+                ..ZERO
+            },
+        },
+        Keyframe {
+            at_s: 2.05,
+            frame: MotionFrame {
+                neck_pitch: 0.92,
+                head_pitch: -1.00,
+                head_yaw: 0.0,
+                head_roll: 0.31,
+                ..ZERO
+            },
+        },
+        // Beat 2b ("你，过……"): 2nd slow big beckon leaning slightly left
+        Keyframe {
+            at_s: 2.50,
+            frame: MotionFrame {
+                neck_pitch: -0.65,
+                head_pitch: 0.25,
+                head_yaw: 0.20,
+                head_roll: -0.22,
+                ..ZERO
+            },
+        },
+        Keyframe {
+            at_s: 2.95,
+            frame: MotionFrame {
+                neck_pitch: 0.98,
+                head_pitch: -1.08,
+                head_yaw: 0.15,
+                head_roll: -0.31,
+                ..ZERO
+            },
+        },
+        Keyframe {
+            at_s: 3.25,
+            frame: MotionFrame {
+                neck_pitch: 0.98,
+                head_pitch: -1.08,
+                head_yaw: 0.15,
+                head_roll: -0.31,
+                ..ZERO
+            },
+        },
+        // Beat 2c ("来，啊——！"): 3rd max-amplitude beckon + long smug freeze staring straight ahead
+        Keyframe {
+            at_s: 3.70,
+            frame: MotionFrame {
+                neck_pitch: -0.70,
+                head_pitch: 0.30,
+                head_yaw: -0.18,
+                head_roll: 0.20,
+                ..ZERO
+            },
+        },
+        Keyframe {
+            at_s: 4.15,
+            frame: MotionFrame {
+                neck_pitch: 1.00,
+                head_pitch: -1.10,
+                head_yaw: -0.10,
+                head_roll: 0.31,
+                ..ZERO
+            },
+        },
+        Keyframe {
+            at_s: 4.70,
+            frame: MotionFrame {
+                neck_pitch: 1.00,
+                head_pitch: -1.10,
+                head_yaw: -0.10,
+                head_roll: 0.31,
+                ..ZERO
+            },
+        },
+        Keyframe { at_s: 5.20, frame: ZERO },
+    ];
+
     match name {
         "bow_welcome" => Some(BOW_WELCOME),
         "look_around" => Some(LOOK_AROUND),
         "shy" => Some(SHY),
         "dance_wiggle" => Some(DANCE_WIGGLE),
+        "taunt_come_here" => Some(TAUNT_COME_HERE),
         _ => None,
     }
 }
@@ -508,7 +667,7 @@ mod tests {
 
     #[test]
     fn test_all_custom_choreographies_stay_within_hardware_safety_bounds() {
-        assert_eq!(CUSTOM_ACTIONS.len(), 4);
+        assert_eq!(CUSTOM_ACTIONS.len(), 5);
         for spec in CUSTOM_ACTIONS {
             assert!(find_custom_action(spec.name).is_some());
             let start = sample_custom_action(spec.name, 0.0).unwrap();

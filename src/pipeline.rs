@@ -31,7 +31,7 @@ use crate::robot::{
     RobotError, RouteDecision, SequenceStep, find_custom_action, match_instant_relax_phrase,
     match_voice_enable_phrase,
 };
-use crate::tts::{AudioFormat, TTSAudio, TTSEngine, build_tts_engine};
+use crate::tts::{AudioFormat, TTSAudio, TTSEngine, TTSOptions, build_tts_engine};
 
 #[derive(Debug, Error)]
 pub enum PipelineError {
@@ -527,14 +527,81 @@ impl TicketAssistantPipeline {
                 Err(e) => (Err(e), false),
             }
         } else {
-            let audible = gate.is_tool_audible(tool, args);
-            if audible {
-                self.microphone.begin_suppress();
-            }
-            let r = gate.execute_tool(tool, args).await;
-            if audible {
-                self.microphone.end_suppress(None);
-            }
+            let sync_speech_spec = if tool == "perform_custom_action" {
+                args.get("action")
+                    .and_then(|v| v.as_str())
+                    .and_then(find_custom_action)
+                    .and_then(|s| s.sync_speech)
+            } else {
+                None
+            };
+
+            let (r, audible) = if let Some(speech_spec) = sync_speech_spec {
+                if gate.readiness().await.motion_ready {
+                    let opts = TTSOptions {
+                        voice: speech_spec.voice.map(str::to_owned),
+                        rate: speech_spec.rate.map(str::to_owned),
+                        pitch: speech_spec.pitch.map(str::to_owned),
+                        volume: speech_spec.volume.map(str::to_owned),
+                    };
+                    let pre_audio = match self
+                        .tts
+                        .synthesize_with_options(speech_spec.text, &opts)
+                        .await
+                    {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            warn!("自定义动作同步台词 TTS 合成失败（仅执行动作）: {e}");
+                            None
+                        }
+                    };
+                    if let Some(audio) = pre_audio {
+                        self.microphone.begin_suppress();
+                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                        let delay_ms = speech_spec.delay_ms;
+                        let motion_fut = async {
+                            let res = gate.execute_tool(tool, args).await;
+                            if res.is_err() {
+                                let _ = cancel_tx.send(());
+                            }
+                            res
+                        };
+                        let audio_fut = async {
+                            tokio::select! {
+                                _ = cancel_rx => {
+                                    self.speaker.stop_current().await;
+                                }
+                                _ = async {
+                                    if delay_ms > 0 {
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    }
+                                    if let Err(e) = self.play_tts_with_lip_sync(&audio).await {
+                                        debug!("自定义动作同步台词对口型播放失败: {e}");
+                                    }
+                                } => {}
+                            }
+                        };
+                        let (r, _) = tokio::join!(motion_fut, audio_fut);
+                        self.microphone.end_suppress(None);
+                        (r, true)
+                    } else {
+                        (gate.execute_tool(tool, args).await, false)
+                    }
+                } else {
+                    (gate.execute_tool(tool, args).await, false)
+                }
+            } else {
+                let aud = gate.is_tool_audible(tool, args);
+                if aud {
+                    self.microphone.begin_suppress();
+                }
+                let r = gate.execute_tool(tool, args).await;
+                if aud {
+                    self.microphone.end_suppress(None);
+                }
+                (r, aud)
+            };
+
             if r.is_ok()
                 && tool == "perform_custom_action"
                 && let Some(speech) = args

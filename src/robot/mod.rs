@@ -836,7 +836,16 @@ impl RobotCatalog {
             let meanings = self
                 .expressions
                 .iter()
-                .map(|e| format!("{}={}（{}）", e.name, e.label, e.meaning))
+                .map(|e| {
+                    if e.name == "mock" {
+                        format!(
+                            "{}={}（{}；注意：若用户要求嘲讽/挑衅/你过来啊，请改用 perform_custom_action 的 taunt_come_here）",
+                            e.name, e.label, e.meaning
+                        )
+                    } else {
+                        format!("{}={}（{}）", e.name, e.label, e.meaning)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("；");
             tools.push(make_tool(
@@ -1785,10 +1794,12 @@ impl RobotActionGate {
                     break;
                 }
             }
-            let _ = self
-                .rpc
-                .call("robot.mouth", json!({ "open": f.mouth_open.clamp(0.0, 1.0) }))
-                .await;
+            if spec.sync_speech.is_none() {
+                let _ = self
+                    .rpc
+                    .call("robot.mouth", json!({ "open": f.mouth_open.clamp(0.0, 1.0) }))
+                    .await;
+            }
 
             if elapsed >= total {
                 break;
@@ -1817,7 +1828,9 @@ impl RobotActionGate {
                 json!({ "neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": 0.0 }),
             )
             .await;
-        let _ = self.rpc.call("robot.mouth", json!({ "open": 0.0 })).await;
+        if spec.sync_speech.is_none() {
+            let _ = self.rpc.call("robot.mouth", json!({ "open": 0.0 })).await;
+        }
 
         if let Some(e) = run_err {
             return Err(e);
@@ -3296,6 +3309,41 @@ mod tests {
             assert_eq!(last_move.1["vx"], 0.0);
             assert_eq!(last_move.1["vy"], 0.0);
             assert_eq!(last_move.1["vyaw"], 0.0);
+        }
+
+        // Execute taunt_come_here (Shen Teng "你过来啊"): planted in place (no robot.move),
+        // slow exaggerated chin-flick beckon + dramatic mocking male voice config.
+        let taunt_spec = find_custom_action("taunt_come_here").unwrap();
+        assert!(!taunt_spec.uses_move, "taunt_come_here should stand in place without backing up");
+        let speech_spec = taunt_spec.sync_speech.expect("expected sync_speech");
+        assert_eq!(speech_spec.voice, Some("zh-CN-YunjianNeural"));
+        assert_eq!(speech_spec.rate, Some("-30%"));
+        let move_count_before = rpc
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "robot.move")
+            .count();
+        let taunt_rec = gate
+            .execute_tool("perform_custom_action", &json!({"action": "taunt_come_here"}))
+            .await
+            .unwrap();
+        assert!(taunt_rec.accepted);
+        assert!(taunt_rec.message.contains("你过来啊"));
+        {
+            let calls = rpc.calls.lock().unwrap();
+            let move_count_after = calls.iter().filter(|(m, _)| m == "robot.move").count();
+            assert_eq!(
+                move_count_before, move_count_after,
+                "taunt_come_here should not send robot.move"
+            );
+            let has_chin_flick = calls.iter().any(|(m, p)| {
+                m == "robot.head"
+                    && p["neck_pitch"].as_f64().unwrap_or(0.0) > 0.85
+                    && p["head_pitch"].as_f64().unwrap_or(0.0) < -0.95
+            });
+            assert!(has_chin_flick, "taunt_come_here should flick chin up & back to beckon");
         }
     }
 }

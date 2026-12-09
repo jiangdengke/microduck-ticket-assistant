@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::config::TTSConfig;
 
-use super::{AudioFormat, TTSAudio, TTSEngine, TTSError};
+use super::{AudioFormat, TTSAudio, TTSEngine, TTSError, TTSOptions};
 
 const BASE_URL: &str = "speech.platform.bing.com/consumer/speech/synthesize/readaloud";
 const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
@@ -398,7 +398,11 @@ impl EdgeTTSEngine {
         Self { config }
     }
 
-    async fn synthesize_once(&self, cleaned_text: &str) -> Result<Vec<u8>, EdgeAttemptError> {
+    async fn synthesize_once(
+        &self,
+        cleaned_text: &str,
+        options: &TTSOptions,
+    ) -> Result<Vec<u8>, EdgeAttemptError> {
         let conn_id = Uuid::new_v4().simple().to_string();
         let gec = generate_sec_ms_gec_v2(None);
         let url = format!(
@@ -451,20 +455,38 @@ impl EdgeTTSEngine {
             .await
             .map_err(|e| EdgeAttemptError::Retryable(format!("发送 speech.config 失败: {e}")))?;
 
-        let voice = normalize_edge_voice(&self.config.edge_voice);
+        let voice_raw = options
+            .voice
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(&self.config.edge_voice);
+        let voice = normalize_edge_voice(voice_raw);
         let escaped = escape_xml(cleaned_text);
-        let rate = if self.config.edge_rate.trim().is_empty() {
-            "+0%"
-        } else {
-            self.config.edge_rate.trim()
-        };
-        let volume = if self.config.edge_volume.trim().is_empty() {
-            "+0%"
-        } else {
-            self.config.edge_volume.trim()
-        };
+        let rate = options
+            .rate
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .or_else(|| {
+                let r = self.config.edge_rate.trim();
+                (!r.is_empty()).then_some(r)
+            })
+            .unwrap_or("+0%");
+        let pitch = options
+            .pitch
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or("+0Hz");
+        let volume = options
+            .volume
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                let v = self.config.edge_volume.trim();
+                (!v.is_empty()).then_some(v)
+            })
+            .unwrap_or("+0%");
         let ssml = format!(
-            "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><voice name='{voice}'><prosody pitch='+0Hz' rate='{rate}' volume='{volume}'>{escaped}</prosody></voice></speak>"
+            "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><voice name='{voice}'><prosody pitch='{pitch}' rate='{rate}' volume='{volume}'>{escaped}</prosody></voice></speak>"
         );
         let req_id = Uuid::new_v4().simple().to_string();
         let ssml_msg = format!(
@@ -533,6 +555,15 @@ impl TTSEngine for EdgeTTSEngine {
     }
 
     async fn synthesize(&self, text: &str) -> Result<TTSAudio, TTSError> {
+        self.synthesize_with_options(text, &TTSOptions::default())
+            .await
+    }
+
+    async fn synthesize_with_options(
+        &self,
+        text: &str,
+        options: &TTSOptions,
+    ) -> Result<TTSAudio, TTSError> {
         let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if cleaned.is_empty() {
             return Err(TTSError::Failed("TTS 文本为空".into()));
@@ -543,7 +574,7 @@ impl TTSEngine for EdgeTTSEngine {
             let mut drm_retried = false;
             let mut retries = 0u32;
             loop {
-                match self.synthesize_once(&cleaned).await {
+                match self.synthesize_once(&cleaned, options).await {
                     Ok(mp3) => return Ok(mp3),
                     Err(EdgeAttemptError::Forbidden403(date_hdr)) => {
                         if drm_retried {
@@ -572,11 +603,18 @@ impl TTSEngine for EdgeTTSEngine {
             .await
             .map_err(|_| TTSError::Failed("edge-tts 合成超时".into()))??;
 
+        let effective_voice = options
+            .voice
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(&self.config.edge_voice);
         info!(
-            "edge-tts 合成完成: {} 字 -> {} bytes MP3 ({})",
+            "edge-tts 合成完成: {} 字 -> {} bytes MP3 ({}, rate={}, pitch={})",
             cleaned.chars().count(),
             mp3_bytes.len(),
-            self.config.edge_voice
+            effective_voice,
+            options.rate.as_deref().unwrap_or(&self.config.edge_rate),
+            options.pitch.as_deref().unwrap_or("+0Hz")
         );
         Ok(TTSAudio {
             data: mp3_bytes,

@@ -122,7 +122,7 @@ microduck-ticket-assistant/
 │   ├── pipeline.rs                   # tokio 核心编排（VAD -> 叮/ASR -> 机票识别 / 大模型动作路由 -> TTS）
 │   ├── robot/
 │   │   ├── mod.rs                    # robotd Unix Socket RPC + padd 输入/嘴巴租约 + ActionGate + 连招编排 + 对口型
-│   │   ├── choreography.rs           # 自定义平滑关键帧编排动作（鞠躬欢迎 / 左右张望 / 害羞 / 跳舞扭屁股）
+│   │   ├── choreography.rs           # 自定义平滑关键帧编排动作（鞠躬欢迎 / 左右张望 / 害羞 / 跳舞扭屁股 / 嘲讽·你过来啊）
 │   │   └── router.rs                 # OpenAI 兼容 Function Calling 语音动作路由器（qwen-flash / deepseek 等）
 │   ├── server.rs                     # axum 局域网 HTTP 控制与调试接口 (:8095)
 │   ├── hardware/

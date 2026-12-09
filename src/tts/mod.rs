@@ -34,10 +34,25 @@ pub struct TTSAudio {
     pub channels: u16,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TTSOptions {
+    pub voice: Option<String>,
+    pub rate: Option<String>,
+    pub pitch: Option<String>,
+    pub volume: Option<String>,
+}
+
 #[async_trait]
 pub trait TTSEngine: Send + Sync {
     fn name(&self) -> &str;
     async fn synthesize(&self, text: &str) -> Result<TTSAudio, TTSError>;
+    async fn synthesize_with_options(
+        &self,
+        text: &str,
+        _options: &TTSOptions,
+    ) -> Result<TTSAudio, TTSError> {
+        self.synthesize(text).await
+    }
 }
 
 /// Offline fallback / unit-test engine that generates a short soft chime PCM16.
