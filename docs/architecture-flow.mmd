@@ -1,21 +1,21 @@
 flowchart TD
-    subgraph S1["① 感知输入与意图路由"]
-        Mic["HAT 麦克风 + Silero VAD<br/>16kHz 采集 · 滤除杂音 · 并行提示音"]
+    subgraph S1["① 感知输入、实时降噪与意图路由"]
+        Mic["HAT 麦克风 + STFT 降噪 + Silero VAD<br/>右声道 HPF · 维纳滤波压噪 · 远场收音"]
         ASR["阿里云百炼 ASR<br/>qwen3-omni-flash 热词转写"]
-        HTTP["局域网 HTTP :8095<br/>/trigger · /robot/* · /speak"]
-        Router(["双层意图路由<br/>0ms 快捷口令 + Function Calling（deepseek-v4.1-flash）"])
+        HTTP["局域网 HTTP :8095<br/>/trigger · /robot/* · /robot/track/*"]
+        Router(["双层意图路由<br/>0ms 快捷急停 / 机票词 + Function Calling（deepseek-v4.1-flash）"])
     end
 
-    subgraph S2["② 四大业务通道"]
+    subgraph S2["② 四大业务编排通道"]
         Ticket["机票视觉识别<br/>mediad 抓拍 → 视觉模型<br/>隐私话术 + V17 测距查表"]
-        Custom["自定义全身编排 & 多步连招<br/>鞠躬欢迎 · 跳舞扭屁股 · 左右张望 · 害羞<br/>run_sequence 自动起坐衔接"]
-        Native["官方动作与语音使能<br/>13 表情 / 7 技能 / 行走 / 4 轴头<br/>脱离手柄两步使能 · 0ms 急停卸力"]
-        Chat["聊天微表情附和 chat_react<br/>思考 / 好奇 / 调皮 / 点头等 9 项<br/>无声冷却节流 · 未使能静默跳过"]
+        Custom["自定义全身编排 & 多步连招<br/>鞠躬欢迎 · 跳舞 · 张望 · 害羞 · 你过来啊<br/>run_sequence 自动起坐衔接"]
+        Track["视觉追踪与激光寻人<br/>YuNet 人脸检测 · 眼神追踪 EyeTrack<br/>喊小鸭过来 · 8×8 ToF 安全刹车"]
+        Native["官方动作 · 使能 · 聊天附和<br/>13 表情 / 7 技能 · 脱离手柄使能 / 卸力<br/>chat_react 日常聊天无声微表情"]
     end
 
     subgraph S3["③ 安全闸门与双路同步输出"]
-        Speech["语音播报 + 实时张嘴对口型<br/>Edge-TTS / CosyVoice · HAT 扬声器<br/>RMS 音量包络驱动鸭嘴 · 播报抑制收音"]
-        Gate["ActionGate 安全闸门 + padd 租约<br/>HOME / 力矩校验 · 实体手柄优先抢断<br/>/run/padd/ai-input & ai-mouth"]
+        Speech["语音播报 + 实时张嘴对口型<br/>Edge-TTS（单次音色覆盖）/ CosyVoice<br/>RMS 音量包络驱动鸭嘴 · 播报抑制收音"]
+        Gate["ActionGate 安全闸门 + 传感器租约<br/>HOME / 力矩校验 · padd 手柄优先抢断<br/>/run/padd/ai-input & ai-mouth · tofd 15Hz"]
     end
 
     RobotD(["robotd 实体驱动（/run/robotd.sock）<br/>全身舵机 · 头部 4 轴 · 鸭嘴同步 · 步态与技能执行"])
@@ -25,14 +25,14 @@ flowchart TD
 
     Router -- "机票词 / scan_ticket" --> Ticket
     Router -- "自定义动作 / 连招" --> Custom
-    Router -- "表情 / 技能 / 使能 / 卸力" --> Native
-    Router -- "日常聊天" --> Chat
+    Router -- "看着我 / 过来找我" --> Track
+    Router -- "表情 / 使能 / 聊天" --> Native
 
     Ticket --> Speech
-    Custom -. "欢迎语" .-> Speech
+    Custom -. "欢迎 / 嘲讽台词" .-> Speech
     Custom --> Gate
+    Track --> Gate
     Native --> Gate
-    Chat --> Gate
 
     Speech -. "嘴部开度同步" .-> RobotD
     Gate -- "受控动作指令" --> RobotD
@@ -45,6 +45,6 @@ flowchart TD
 
     class Mic,ASR,HTTP entry
     class Router router
-    class Ticket,Custom,Native,Chat lane
+    class Ticket,Custom,Track,Native lane
     class Speech,Gate output
     class RobotD hw
