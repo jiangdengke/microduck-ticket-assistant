@@ -23,12 +23,14 @@ use crate::config::AppConfig;
 use crate::hardware::speaker::{decode_mp3_symphonia, unpack_wav_pcm16};
 use crate::hardware::{
     CameraFrame, CameraProvider, CameraStream, MicrophoneProvider, MicrophoneStream,
-    SpeakerBackend, SpeakerPlayer, SpeechSegment, build_soft_ack_tone_pcm16,
+    SpeakerBackend, SpeakerPlayer, SpeechSegment, TofProvider, TofStream,
+    build_soft_ack_tone_pcm16,
 };
 use crate::lounge::{LoungeDistanceCatalog, extract_gate_from_text};
 use crate::robot::{
-    ActionExecutionRecord, ActionRouter, BailianActionRouter, CUSTOM_ACTIONS, RobotActionGate,
-    RobotError, RouteDecision, SequenceStep, find_custom_action, match_instant_relax_phrase,
+    ActionExecutionRecord, ActionRouter, BailianActionRouter, CUSTOM_ACTIONS, OnTrackComplete,
+    RobotActionGate, RobotError, RouteDecision, SequenceStep, TrackMode, TrackOutcome,
+    VisualTracker, find_custom_action, match_instant_relax_phrase, match_stop_tracking_phrase,
     match_voice_enable_phrase,
 };
 use crate::tts::{AudioFormat, TTSAudio, TTSEngine, TTSOptions, build_tts_engine};
@@ -133,6 +135,8 @@ pub struct TicketAssistantPipeline {
     pub lounge_catalog: Option<LoungeDistanceCatalog>,
     pub robot_gate: Option<Arc<RobotActionGate>>,
     pub action_router: Option<Arc<dyn ActionRouter>>,
+    pub tof_stream: Option<Arc<TofStream>>,
+    pub visual_tracker: Option<Arc<VisualTracker>>,
 
     state: StdMutex<PipelineState>,
     busy_lock: Mutex<()>,
@@ -244,6 +248,15 @@ impl TicketAssistantPipeline {
             config.voice_ack_cue_volume,
         );
 
+        let (tof_stream, visual_tracker) = if let Some(gate) = &robot_gate {
+            let tof = TofStream::new(&config.robot.tof_socket_path);
+            let tof_dyn: Arc<dyn TofProvider> = tof.clone();
+            let tracker = VisualTracker::new(Arc::clone(gate), Arc::clone(&camera), tof_dyn);
+            (Some(tof), Some(tracker))
+        } else {
+            (None, None)
+        };
+
         Arc::new(Self {
             config,
             microphone,
@@ -255,6 +268,8 @@ impl TicketAssistantPipeline {
             lounge_catalog,
             robot_gate,
             action_router,
+            tof_stream,
+            visual_tracker,
             state: StdMutex::new(PipelineState {
                 phase: "idle".into(),
                 ..Default::default()
@@ -275,6 +290,9 @@ impl TicketAssistantPipeline {
         }
         self.camera.start().await;
 
+        if let Some(tof) = &self.tof_stream {
+            tof.start();
+        }
         if let Some(gate) = &self.robot_gate
             && let Err(e) = gate.refresh_catalog().await
         {
@@ -324,6 +342,12 @@ impl TicketAssistantPipeline {
     pub async fn stop(&self) {
         if !self.started.swap(false, Ordering::SeqCst) {
             return;
+        }
+        if let Some(tracker) = &self.visual_tracker {
+            tracker.stop("服务停止").await;
+        }
+        if let Some(tof) = &self.tof_stream {
+            tof.stop();
         }
         self.speaker.stop_current().await;
         self.microphone.stop().await;
@@ -485,6 +509,7 @@ impl TicketAssistantPipeline {
             "readiness": readiness,
             "catalog": catalog,
             "custom_actions": CUSTOM_ACTIONS,
+            "tracker": self.tracker_status(),
             "last_action": last_action,
             "last_action_at": if last_action_at > 0.0 {
                 Some((last_action_at * 1000.0).round() / 1000.0)
@@ -492,6 +517,92 @@ impl TicketAssistantPipeline {
                 None
             },
         })
+    }
+
+    pub fn is_tracking_active(&self) -> bool {
+        self.visual_tracker
+            .as_ref()
+            .is_some_and(|t| t.is_active())
+    }
+
+    pub fn tracker_status(&self) -> Value {
+        match &self.visual_tracker {
+            Some(t) => serde_json::to_value(t.status()).unwrap_or(Value::Null),
+            None => json!({ "active": false, "phase": "disabled" }),
+        }
+    }
+
+    pub async fn start_visual_tracking(
+        self: &Arc<Self>,
+        mode: TrackMode,
+    ) -> Result<ActionExecutionRecord, RobotError> {
+        let Some(tracker) = &self.visual_tracker else {
+            return Err(RobotError::Transport("机器人视觉追踪模块未启用".into()));
+        };
+        let weak = Arc::downgrade(self);
+        let rt = tokio::runtime::Handle::current();
+        let on_done: OnTrackComplete = Arc::new(move |done_mode, outcome| {
+            let Some(pipe) = weak.upgrade() else {
+                return;
+            };
+            if done_mode == TrackMode::ComeToMe {
+                let speech = match outcome {
+                    TrackOutcome::Arrived => Some("我过来啦！"),
+                    TrackOutcome::NotFound => Some("我转了一圈，没找到你呀。"),
+                    _ => None,
+                };
+                if let Some(line) = speech {
+                    rt.spawn(async move {
+                        if let Err(e) = pipe.speak_text(line).await {
+                            debug!("视觉追踪到达播报失败: {e}");
+                        }
+                    });
+                }
+            }
+        });
+
+        let st = tracker.start(mode, Some(on_done)).await?;
+        let tool_name = match mode {
+            TrackMode::EyeTrack => "start_eye_tracking",
+            TrackMode::ComeToMe => "come_to_me",
+        };
+        let rec = ActionExecutionRecord {
+            tool: tool_name.into(),
+            arguments: json!({ "mode": mode, "status": st }),
+            accepted: true,
+            status: "started".into(),
+            message: format!("已启动{}", mode.label()),
+            audible: false,
+        };
+        if let Ok(mut s) = self.state.lock() {
+            s.last_action = Some(rec.clone());
+            s.last_action_at = unix_now_f64();
+        }
+        Ok(rec)
+    }
+
+    pub async fn stop_visual_tracking(&self, reason: &str) -> ActionExecutionRecord {
+        let stopped = match &self.visual_tracker {
+            Some(t) => t.stop(reason).await,
+            None => false,
+        };
+        let rec = ActionExecutionRecord {
+            tool: "stop_tracking".into(),
+            arguments: json!({ "reason": reason, "was_active": stopped }),
+            accepted: true,
+            status: if stopped { "stopped" } else { "already_idle" }.into(),
+            message: if stopped {
+                "已停止视觉追踪".into()
+            } else {
+                "当前未处于视觉追踪状态".into()
+            },
+            audible: false,
+        };
+        if let Ok(mut s) = self.state.lock() {
+            s.last_action = Some(rec.clone());
+            s.last_action_at = unix_now_f64();
+        }
+        rec
     }
 
     pub async fn execute_robot_tool(
@@ -502,6 +613,11 @@ impl TicketAssistantPipeline {
         let Some(gate) = &self.robot_gate else {
             return Err(RobotError::Transport("机器人动作模块未启用".into()));
         };
+        if let Some(t) = &self.visual_tracker
+            && t.is_active()
+        {
+            t.stop("切换到新机器人动作").await;
+        }
         let _busy = self
             .busy_lock
             .try_lock()
@@ -569,7 +685,13 @@ impl TicketAssistantPipeline {
                         let audio_fut = async {
                             tokio::select! {
                                 _ = cancel_rx => {
-                                    self.speaker.stop_current().await;
+                                    if let Some(tracker) = &self.visual_tracker {
+            tracker.stop("服务停止").await;
+        }
+        if let Some(tof) = &self.tof_stream {
+            tof.stop();
+        }
+        self.speaker.stop_current().await;
                                 }
                                 _ = async {
                                     if delay_ms > 0 {
@@ -812,6 +934,13 @@ impl TicketAssistantPipeline {
                             }
                         }
                         "relax_robot" => self.relax_robot_motion().await,
+                        "start_eye_tracking" => {
+                            self.start_visual_tracking(TrackMode::EyeTrack).await
+                        }
+                        "come_to_me" => self.start_visual_tracking(TrackMode::ComeToMe).await,
+                        "stop_tracking" => {
+                            Ok(self.stop_visual_tracking("HTTP 路由停止追踪").await)
+                        }
                         _ => self.execute_robot_tool(&tool, &arguments).await,
                     };
                     match exec_res {
@@ -890,6 +1019,11 @@ impl TicketAssistantPipeline {
 
     /// Immediate emergency torque-off (`robot.relax`), never blocked by `busy_lock`.
     pub async fn relax_robot_motion(&self) -> Result<ActionExecutionRecord, RobotError> {
+        if let Some(t) = &self.visual_tracker
+            && t.is_active()
+        {
+            t.stop("急停卸力中断追踪").await;
+        }
         let Some(gate) = &self.robot_gate else {
             return Err(RobotError::Transport("机器人动作模块未启用".into()));
         };
@@ -1075,6 +1209,11 @@ impl TicketAssistantPipeline {
         demo: bool,
         announce: Option<bool>,
     ) -> Result<RunRecord, PipelineError> {
+        if let Some(t) = &self.visual_tracker
+            && t.is_active()
+        {
+            t.stop("切换为机票视觉识别").await;
+        }
         let _busy = self
             .busy_lock
             .try_lock()
@@ -1130,7 +1269,13 @@ impl TicketAssistantPipeline {
                     .await
                     .is_err()
             {
-                self.speaker.stop_current().await;
+                if let Some(tracker) = &self.visual_tracker {
+            tracker.stop("服务停止").await;
+        }
+        if let Some(tof) = &self.tof_stream {
+            tof.stop();
+        }
+        self.speaker.stop_current().await;
             }
 
             // 3. Synthesize speech via TTS and play out of HAT speaker
@@ -1308,6 +1453,25 @@ impl TicketAssistantPipeline {
                 }
                 return;
             }
+            // 0ms fast-path voice interrupt while eye-tracking or come-to-me is active
+            if self.is_tracking_active() && match_stop_tracking_phrase(&transcript) {
+                info!(
+                    "语音命中即时停止追踪口令 ({}ms): {:?} -> 立即停步回正",
+                    asr_res.latency_ms, transcript
+                );
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.last_transcript = transcript.clone();
+                    s.last_keyword = "robot:stop_tracking".into();
+                    s.last_transcript_at = unix_now_f64();
+                }
+                if let Some(h) = cue_handle {
+                    let _ = tokio::time::timeout(Duration::from_millis(600), h).await;
+                }
+                self.stop_visual_tracking("语音口令立即停止").await;
+                let _ = self.speak_text("好的，已停下。").await;
+                return;
+            }
 
             let robot_routing = self.robot_gate.is_some() && self.action_router.is_some();
             let fast_keywords: Vec<String> = if robot_routing {
@@ -1441,7 +1605,43 @@ impl TicketAssistantPipeline {
                             }
                             return;
                         }
+                        if tool == "start_eye_tracking" || tool == "come_to_me" {
+                            let mode = if tool == "come_to_me" {
+                                TrackMode::ComeToMe
+                            } else {
+                                TrackMode::EyeTrack
+                            };
+                            match self.start_visual_tracking(mode).await {
+                                Ok(rec) => info!(
+                                    "语音触发视觉追踪已启动: {} ({})",
+                                    rec.tool, rec.message
+                                ),
+                                Err(e) => {
+                                    warn!("语音触发视觉追踪被拦截/失败: {e}");
+                                    if self.config.robot.speak_on_denied {
+                                        let hint = format_denied_speech(
+                                            &e.to_string(),
+                                            self.config.robot.allow_voice_enable,
+                                        );
+                                        let _ = self.speak_text(hint).await;
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if tool == "stop_tracking" {
+                            let rec = self.stop_visual_tracking("语音指令停止追踪").await;
+                            info!("语音触发停止视觉追踪: {}", rec.message);
+                            if rec.status == "stopped" {
+                                let _ = self.speak_text("好的，已停下。").await;
+                            }
+                            return;
+                        }
                         if tool == "chat_react" {
+                            if self.is_tracking_active() {
+                                debug!("视觉追踪进行中，跳过正常聊天附和表情");
+                                return;
+                            }
                             if !self.config.robot.chat_react_enabled {
                                 debug!("聊天附和表情已关闭，静默忽略");
                                 return;

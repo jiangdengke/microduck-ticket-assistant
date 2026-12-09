@@ -94,6 +94,7 @@ const ROUTER_SYSTEM_PROMPT: &str = concat!(
     "2. 情绪与互动表达（点头、快速点头、摇头、同意、听懂了吗、否认、好奇、思考、难过、伤心欲绝、生气、兴奋、大笑、调皮、卖萌、不服气、不耐烦）-> 优先调用 express_emotion。\n",
     "3. 身体动作技能（翻滚 roulade、左脚踢 kick_left、右脚踢 kick_right、滑轮站立 roller_stand、装死 play_dead、低头捡物 ground_pick）-> 调用 perform_skill。\n",
     "3b. 自定义特色编排动作（鞠躬欢迎/鞠躬/欢迎客人 bow_welcome、左右张望/东张西望/看看四周 look_around、害羞/不好意思/扭捏 shy、跳舞/扭屁股/跳个舞 dance_wiggle、嘲讽/挑衅/你过来啊/勾手指挑衅/学沈腾嘲讽 taunt_come_here）-> 必须调用 perform_custom_action（注意：用户说“嘲讽/挑衅/你过来啊”一律用 taunt_come_here，不要用 mock）。\n",
+    "3c. 摄像头视觉追踪与寻人：让小鸭一直看着自己（“看着我”“开启眼神追踪”“盯人模式”“盯着我看”）-> 调用 start_eye_tracking；让小鸭走过来找自己（“小鸭过来”“过来找我”“走到我身边来”“来我这儿”）-> 调用 come_to_me；要求停止追踪（“别看了”“关闭追踪”“退出追踪”“不用过来了”）-> 调用 stop_tracking。\n",
     "4. 坐下/蹲下 -> 调用 sit_down；站起来/起立/起身 -> 调用 stand_up。\n",
     "5. 行走/前进/后退/侧移/左转/右转/转圈（如“往前走两步”“往左转一下”）-> 调用 walk_short，合理选择 vx/vy/vyaw 和 seconds（0.5~2.5s）。\n",
     "6. 停下/别动/站住 -> 调用 stop_moving。\n",

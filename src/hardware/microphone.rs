@@ -22,6 +22,7 @@ use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use super::denoise::{SpectralDenoiser, boost_pcm16_soft_limit};
 use crate::config::AudioConfig;
 use crate::hardware::speaker::find_in_path;
 
@@ -140,7 +141,7 @@ pub fn normalize_pcm16_for_asr(pcm16: &[u8], target_peak: f64, max_gain: f64) ->
         }
     }
     let peak_norm = peak / 32768.0;
-    let gain = if peak_norm < 0.01 || peak_norm >= target_peak {
+    let gain = if peak_norm < 0.003 || peak_norm >= target_peak {
         1.0
     } else {
         (target_peak / peak_norm).min(max_gain)
@@ -217,8 +218,8 @@ fn ort_dylib_name() -> String {
 }
 
 /// Mirror of Microduck `duck-control/src/policy.rs::ensure_runtime`: probe with `libloading`
-/// before calling `ort`, so a missing dylib degrades cleanly to energy VAD instead of panicking.
-fn probe_onnx_runtime() -> Result<(), String> {
+/// before calling `ort`, so a missing dylib degrades cleanly instead of panicking.
+pub(crate) fn probe_onnx_runtime() -> Result<(), String> {
     static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
     PROBE
         .get_or_init(|| {
@@ -474,7 +475,9 @@ impl AdaptiveEnergyVAD {
 
     pub fn threshold(&self) -> f64 {
         if self.silero.is_some() {
-            self.config.vad_min_rms.max(self.noise_floor * 1.25)
+            // Trust Silero neural speech detection down to far-field / low-SNR levels;
+            // only enforce the static floor guard (`vad_min_rms`) so servo hum does not lock out speech.
+            self.config.vad_min_rms
         } else {
             self.config
                 .vad_min_rms
@@ -490,6 +493,10 @@ impl AdaptiveEnergyVAD {
 
     pub fn is_speaking(&self) -> bool {
         self.in_speech
+    }
+
+    pub fn last_speech_prob(&self) -> f32 {
+        self.last_speech_prob
     }
 
     pub fn reset(&mut self, reset_neural: bool) {
@@ -617,7 +624,7 @@ impl AdaptiveEnergyVAD {
         } else {
             self.speech_chunks.push(pcm16.to_vec());
             self.speech_frames += 1;
-            if use_silero && win_ran && win_prob >= 0.50 {
+            if use_silero && win_ran && win_prob >= 0.40 {
                 self.voiced_windows += 1;
             }
             let is_active = if use_silero {
@@ -662,7 +669,7 @@ impl AdaptiveEnergyVAD {
                     let peak_dbfs = (20.0 * seg_peak.max(1e-12).log10()).max(-96.0);
                     let duration_s =
                         raw.len() as f64 / (self.sample_rate as f64 * self.channels as f64 * 2.0);
-                    let clean_pcm = normalize_pcm16_for_asr(&raw, 0.65, 4.5);
+                    let clean_pcm = normalize_pcm16_for_asr(&raw, 0.80, 10.0);
                     let wav_bytes = pcm16_to_wav(&clean_pcm, self.sample_rate, self.channels);
                     segment = Some(SpeechSegment {
                         pcm16: raw,
@@ -787,10 +794,12 @@ impl MicrophoneStream {
             return;
         };
         if config.mic_enable_hpf {
+            // `ADC HPF Cut-off` has 2 enum items (Left, Right); set BOTH to `1` (`0.0045xFs` ≈ 72Hz)
+            // so the Right channel (`Mic3R`) actually enables hardware HPF instead of staying Disabled!
             let _ = tokio::time::timeout(
                 Duration::from_secs(3),
                 Command::new(&amixer)
-                    .args(["-c", "aic3104", "sset", "ADC HPF Cut-off", "0.0045xFs"])
+                    .args(["-c", "aic3104", "cset", "name=ADC HPF Cut-off", "1,1"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status(),
@@ -950,6 +959,7 @@ impl MicrophoneProvider for MicrophoneStream {
 
                 let mut buf = Vec::with_capacity(raw_frame_bytes * 4);
                 let mut read_tmp = vec![0u8; (raw_frame_bytes * 4).max(4096)];
+                let mut denoiser = SpectralDenoiser::new();
 
                 loop {
                     let n = tokio::select! {
@@ -976,7 +986,6 @@ impl MicrophoneProvider for MicrophoneStream {
                         } else {
                             raw_frame
                         };
-                        let _ = raw_tx.send(frame.clone());
 
                         let (calibrating, suppressed) = {
                             let now = Instant::now();
@@ -987,10 +996,19 @@ impl MicrophoneProvider for MicrophoneStream {
                             let sup = s.depth > 0 || s.until.is_some_and(|u| now < u);
                             (cal, sup)
                         };
+
+                        // Suppress stationary chassis/servo/fan hum BEFORE Silero VAD & ASR,
+                        // freezing noise PSD during TTS playback or active human speech.
+                        let allow_noise_update = calibrating
+                            || (!suppressed && !vad.is_speaking() && vad.last_speech_prob() < 0.20);
+                        let denoised = denoiser.process_pcm16(&frame, allow_noise_update);
+                        let clean_frame = boost_pcm16_soft_limit(&denoised, 2.2);
+                        let _ = raw_tx.send(clean_frame.clone());
+
                         if calibrating {
-                            vad.calibrate_noise(&frame);
+                            vad.calibrate_noise(&clean_frame);
                         }
-                        let (level, maybe_seg) = vad.process(&frame, None, suppressed);
+                        let (level, maybe_seg) = vad.process(&clean_frame, None, suppressed);
                         if let Ok(mut w) = latest_level.write() {
                             *w = Some(level);
                         }
@@ -1310,5 +1328,22 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert!(emitted[0].duration_s > 0.25);
         assert!(resets.load(Ordering::Relaxed) >= 1);
+
+        // Far-field speech inside servo hum (same RMS as noise_floor, Silero prob=0.72) must STILL trigger!
+        prob_bits.store(0.72f32.to_bits(), Ordering::Relaxed);
+        let mut far_emitted = Vec::new();
+        for _ in 0..16 {
+            if let Some(seg) = vad.process(&noise, None, false).1 {
+                far_emitted.push(seg);
+            }
+        }
+        assert!(vad.is_speaking(), "far-field speech inside servo hum should trigger Silero VAD");
+        prob_bits.store(0.05f32.to_bits(), Ordering::Relaxed);
+        for _ in 0..15 {
+            if let Some(seg) = vad.process(&noise, None, false).1 {
+                far_emitted.push(seg);
+            }
+        }
+        assert_eq!(far_emitted.len(), 1);
     }
 }

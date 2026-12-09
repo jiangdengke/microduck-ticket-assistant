@@ -20,7 +20,7 @@ use tracing::info;
 
 use crate::config::ServerConfig;
 use crate::pipeline::{PipelineError, TicketAssistantPipeline};
-use crate::robot::{RobotError, SequenceStep};
+use crate::robot::{RobotError, SequenceStep, TrackMode};
 
 #[derive(Debug, Default, Deserialize)]
 struct TriggerBody {
@@ -266,6 +266,58 @@ async fn handle_robot_home(State(pipeline): State<Arc<TicketAssistantPipeline>>)
     }
 }
 
+async fn handle_robot_track_status(
+    State(pipeline): State<Arc<TicketAssistantPipeline>>,
+) -> Response {
+    no_store_json(StatusCode::OK, pipeline.tracker_status())
+}
+
+async fn handle_robot_track_start(
+    State(pipeline): State<Arc<TicketAssistantPipeline>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                return no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "ok": false, "error": "请求体必须为合法 JSON" }),
+                );
+            }
+        }
+    };
+    let mode_raw = payload
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("eye");
+    let Some(mode) = TrackMode::from_str_loose(mode_raw) else {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": format!("无效追踪模式：{mode_raw}（可选 eye 或 come）") }),
+        );
+    };
+    match pipeline.start_visual_tracking(mode).await {
+        Ok(rec) => no_store_json(StatusCode::OK, json!({ "ok": true, "execution": rec })),
+        Err(RobotError::Denied(msg)) => {
+            no_store_json(StatusCode::CONFLICT, json!({ "ok": false, "error": msg }))
+        }
+        Err(RobotError::Transport(msg)) => no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "error": msg }),
+        ),
+    }
+}
+
+async fn handle_robot_track_stop(
+    State(pipeline): State<Arc<TicketAssistantPipeline>>,
+) -> Response {
+    let rec = pipeline.stop_visual_tracking("HTTP 手动停止追踪").await;
+    no_store_json(StatusCode::OK, json!({ "ok": true, "execution": rec }))
+}
+
 pub fn build_router(pipeline: Arc<TicketAssistantPipeline>) -> Router {
     Router::new()
         .route("/", get(handle_health))
@@ -281,6 +333,9 @@ pub fn build_router(pipeline: Arc<TicketAssistantPipeline>) -> Router {
         .route("/robot/enable", post(handle_robot_enable))
         .route("/robot/relax", post(handle_robot_relax))
         .route("/robot/home", post(handle_robot_home))
+        .route("/robot/track/status", get(handle_robot_track_status))
+        .route("/robot/track/start", post(handle_robot_track_start))
+        .route("/robot/track/stop", post(handle_robot_track_stop))
         .with_state(pipeline)
 }
 

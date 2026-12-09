@@ -39,6 +39,106 @@ pub struct CameraFrame {
     pub source: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct RawUyvyFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rotate: u32,
+    pub uyvy: Vec<u8>,
+    pub captured_at_us: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LetterboxMeta {
+    pub input_size: usize,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub fitted_w: f32,
+    pub fitted_h: f32,
+    pub upright_w: usize,
+    pub upright_h: usize,
+}
+
+/// Convert a raw `mediad` UYVY frame directly into an upright, letterboxed CHW BGR `f32` tensor
+/// (`[1, 3, size, size]`, values `0.0..=255.0`) for YuNet ONNX inference in a single subsampling
+/// pass — matching `mediad`'s `uyvy::Turn` rotation convention without decoding full-res RGB/PNG.
+pub fn letterbox_bgr_from_uyvy(frame: &RawUyvyFrame, size: usize) -> (Vec<f32>, LetterboxMeta) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let rot = frame.rotate % 360;
+    let (upright_w, upright_h) = match rot {
+        90 | 270 => (h, w),
+        _ => (w, h),
+    };
+    let scale = (size as f32 / upright_w.max(1) as f32).min(size as f32 / upright_h.max(1) as f32);
+    let fitted_w = ((upright_w as f32 * scale).round() as usize).clamp(1, size);
+    let fitted_h = ((upright_h as f32 * scale).round() as usize).clamp(1, size);
+    let pad_x = (size - fitted_w) / 2;
+    let pad_y = (size - fitted_h) / 2;
+    let stride = w * 2;
+    let plane = size * size;
+
+    let mut chw = vec![114.0_f32; 3 * plane];
+    if w >= 2 && h >= 1 && frame.uyvy.len() >= stride {
+        for y in 0..fitted_h {
+            let uy = (y * upright_h) / fitted_h;
+            let dst_row = (y + pad_y) * size;
+            for x in 0..fitted_w {
+                let ux = (x * upright_w) / fitted_w;
+                let (sx, sy) = match rot {
+                    90 => (uy, h.saturating_sub(1).saturating_sub(ux)),
+                    180 => (
+                        w.saturating_sub(1).saturating_sub(ux),
+                        h.saturating_sub(1).saturating_sub(uy),
+                    ),
+                    270 => (w.saturating_sub(1).saturating_sub(uy), ux),
+                    _ => (ux, uy),
+                };
+                let row = sy * stride;
+                if row + stride > frame.uyvy.len() {
+                    continue;
+                }
+                let pair = row + (sx / 2) * 4;
+                if pair + 3 >= frame.uyvy.len() {
+                    continue;
+                }
+                let luma = frame.uyvy[pair + 1 + 2 * (sx & 1)] as i32 - 16;
+                let u = frame.uyvy[pair] as i32 - 128;
+                let v = frame.uyvy[pair + 2] as i32 - 128;
+
+                // BT.601 limited-range YUV -> BGR (matching Microduck ISP & OpenCV YuNet BGR input).
+                let r = ((298 * luma + 409 * v + 128) >> 8).clamp(0, 255) as f32;
+                let g = ((298 * luma - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as f32;
+                let b = ((298 * luma + 516 * u + 128) >> 8).clamp(0, 255) as f32;
+
+                let idx = dst_row + x + pad_x;
+                chw[idx] = b;
+                chw[plane + idx] = g;
+                chw[2 * plane + idx] = r;
+            }
+        }
+    }
+
+    (
+        chw,
+        LetterboxMeta {
+            input_size: size,
+            pad_x: pad_x as f32,
+            pad_y: pad_y as f32,
+            fitted_w: fitted_w as f32,
+            fitted_h: fitted_h as f32,
+            upright_w,
+            upright_h,
+        },
+    )
+}
+
+#[async_trait]
+pub trait RawFrameSource: Send {
+    async fn next_uyvy(&mut self) -> Result<RawUyvyFrame, CameraError>;
+    async fn close(self: Box<Self>);
+}
+
 fn unix_now_f64() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -78,6 +178,11 @@ pub trait CameraProvider: Send + Sync {
         count: Option<usize>,
         interval_s: Option<f64>,
     ) -> Result<Vec<CameraFrame>, CameraError>;
+
+    /// Acquire a live raw UYVY frame stream (holds a `mediad` wake lease until `close()`).
+    async fn acquire_raw_stream(&self) -> Result<Box<dyn RawFrameSource>, CameraError> {
+        Err(CameraError::Failed("当前摄像头提供者不支持原始 UYVY 实时流".into()))
+    }
 }
 
 type WsStream =
@@ -202,7 +307,7 @@ impl CameraWakeLease {
     }
 }
 
-async fn read_media_sock_luma(sock_path: &Path) -> Result<(f64, u64), CameraError> {
+async fn read_media_sock_uyvy(sock_path: &Path) -> Result<RawUyvyFrame, CameraError> {
     let fut = async {
         let mut stream = UnixStream::connect(sock_path)
             .await
@@ -245,12 +350,20 @@ async fn read_media_sock_luma(sock_path: &Path) -> Result<(f64, u64), CameraErro
             .and_then(|v| v.as_u64())
             .ok_or_else(|| CameraError::Failed("media.sock 缺少 bytes 字段".into()))?
             as usize;
+        if size == 0 || size > 16 * 1024 * 1024 {
+            return Err(CameraError::Failed(format!("media.sock 帧大小异常: {size}")));
+        }
+        let width = meta.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
+        let height = meta.get("height").and_then(|v| v.as_u64()).unwrap_or(720) as u32;
+        let rotate = meta.get("rotate").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let stamp = meta
             .get("captured_at_unix_us")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
 
-        let mut pixels = pending[nl_pos + 1..].to_vec();
+        let mut pixels = Vec::with_capacity(size);
+        let initial = &pending[nl_pos + 1..];
+        pixels.extend_from_slice(&initial[..initial.len().min(size)]);
         while pixels.len() < size {
             let n = stream
                 .read(&mut tmp)
@@ -259,24 +372,54 @@ async fn read_media_sock_luma(sock_path: &Path) -> Result<(f64, u64), CameraErro
             if n == 0 {
                 return Err(CameraError::Failed("media.sock 像素流提前结束".into()));
             }
-            pixels.extend_from_slice(&tmp[..n]);
+            let need = size - pixels.len();
+            pixels.extend_from_slice(&tmp[..n.min(need)]);
         }
 
-        let mut sum: u64 = 0;
-        let mut cnt: u64 = 0;
-        let mut idx = 1usize;
-        while idx < size {
-            sum += pixels[idx] as u64;
-            cnt += 1;
-            idx += 16;
-        }
-        let mean = sum as f64 / cnt.max(1) as f64;
-        Ok((mean, stamp))
+        Ok(RawUyvyFrame {
+            width,
+            height,
+            rotate,
+            uyvy: pixels,
+            captured_at_us: stamp,
+        })
     };
 
     tokio::time::timeout(Duration::from_millis(1200), fut)
         .await
-        .map_err(|_| CameraError::Failed("摄像头测光超时".into()))?
+        .map_err(|_| CameraError::Failed("读取摄像头原始帧超时".into()))?
+}
+
+async fn read_media_sock_luma(sock_path: &Path) -> Result<(f64, u64), CameraError> {
+    let frame = read_media_sock_uyvy(sock_path).await?;
+    let mut sum: u64 = 0;
+    let mut cnt: u64 = 0;
+    let mut idx = 1usize;
+    while idx < frame.uyvy.len() {
+        sum += frame.uyvy[idx] as u64;
+        cnt += 1;
+        idx += 16;
+    }
+    let mean = sum as f64 / cnt.max(1) as f64;
+    Ok((mean, frame.captured_at_us))
+}
+
+struct LiveUyvySource {
+    sock_path: PathBuf,
+    lease: Option<CameraWakeLease>,
+}
+
+#[async_trait]
+impl RawFrameSource for LiveUyvySource {
+    async fn next_uyvy(&mut self) -> Result<RawUyvyFrame, CameraError> {
+        read_media_sock_uyvy(&self.sock_path).await
+    }
+
+    async fn close(mut self: Box<Self>) {
+        if let Some(lease) = self.lease.take() {
+            lease.release().await;
+        }
+    }
 }
 
 pub struct CameraStream {
@@ -593,6 +736,47 @@ impl CameraProvider for CameraStream {
         }
         result
     }
+
+    async fn acquire_raw_stream(&self) -> Result<Box<dyn RawFrameSource>, CameraError> {
+        let sock_path = PathBuf::from(&self.config.media_socket_path);
+        if !sock_path.exists() {
+            return Err(CameraError::Failed(format!(
+                "未找到 mediad 原始帧套接字：{}",
+                sock_path.display()
+            )));
+        }
+        let lease = CameraWakeLease::acquire(
+            &self.config.signalling_url,
+            &self.stop_flag,
+            Duration::from_secs_f64(self.config.cold_wake_timeout_s.max(2.0)),
+        )
+        .await?;
+
+        let capture_path = PathBuf::from(&self.config.capture_state_path);
+        let deadline =
+            Instant::now() + Duration::from_secs_f64(self.config.cold_wake_timeout_s.max(2.0));
+        while capture_path.exists() && Instant::now() < deadline {
+            match self.capture_status().get("status").and_then(|v| v.as_str()) {
+                Some("active") => break,
+                Some("error") => {
+                    lease.release().await;
+                    return Err(CameraError::Failed("IMX219 相机启动失败".into()));
+                }
+                _ => {
+                    if self.sleep_or_stop(Duration::from_millis(50)).await {
+                        lease.release().await;
+                        return Err(CameraError::Failed("相机唤醒已中止".into()));
+                    }
+                }
+            }
+        }
+        // Brief exposure warmup so first tracked frame isn't pitch black.
+        let _ = self.sleep_or_stop(Duration::from_millis(350)).await;
+        Ok(Box::new(LiveUyvySource {
+            sock_path,
+            lease: Some(lease),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -640,5 +824,24 @@ mod tests {
         let png = make_minimal_png(64, 48);
         assert_eq!(parse_png_size(&png).unwrap(), (64, 48));
         assert!(parse_png_size(b"not a png").is_err());
+    }
+
+    #[test]
+    fn test_letterbox_bgr_from_uyvy_rotates_and_preserves_aspect() {
+        // 4x2 neutral-grey UYVY frame (Y=128, U=128, V=128) rotated 90° -> upright 2x4 portrait.
+        let frame = RawUyvyFrame {
+            width: 4,
+            height: 2,
+            rotate: 90,
+            uyvy: vec![128u8; 4 * 2 * 2],
+            captured_at_us: 1,
+        };
+        let (chw, meta) = letterbox_bgr_from_uyvy(&frame, 32);
+        assert_eq!(chw.len(), 3 * 32 * 32);
+        assert_eq!((meta.upright_w, meta.upright_h), (2, 4));
+        assert_eq!(meta.fitted_w, 16.0);
+        assert_eq!(meta.fitted_h, 32.0);
+        assert_eq!(meta.pad_x, 8.0);
+        assert_eq!(meta.pad_y, 0.0);
     }
 }

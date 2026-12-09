@@ -115,7 +115,7 @@ pub struct AudioConfig {
     pub mic_channels: u16,
     /// `aic3104` HAT wires `Mic3R` to Right PGA only (`"right"` | `"left"` | `"mono"`).
     pub mic_capture_channel: String,
-    /// `0..=119` (74 ≈ +37 dB on `aic3104`); `<= 0` disables auto-setting.
+    /// `0..=119` (82 ≈ +41 dB on `aic3104` for clean far-field pickup); `<= 0` disables auto-setting.
     pub mic_pga_volume: i32,
     /// Enable `aic3104` hardware ADC HPF (`0.0045xFs`) to kill DC offset.
     pub mic_enable_hpf: bool,
@@ -150,7 +150,7 @@ impl Default for AudioConfig {
             mic_sample_rate: 16000,
             mic_channels: 1,
             mic_capture_channel: "right".into(),
-            mic_pga_volume: 74,
+            mic_pga_volume: 82,
             mic_enable_hpf: true,
             mic_frame_ms: 20,
             speaker_sample_rate: 24000,
@@ -158,15 +158,15 @@ impl Default for AudioConfig {
             vad_enabled: true,
             vad_backend: "auto".into(),
             vad_model_path: String::new(),
-            vad_speech_prob_start: 0.60,
-            vad_speech_prob_sustain: 0.35,
-            vad_min_speech_chunks: 4,
-            vad_min_rms: 0.015,
+            vad_speech_prob_start: 0.40,
+            vad_speech_prob_sustain: 0.22,
+            vad_min_speech_chunks: 2,
+            vad_min_rms: 0.003,
             vad_noise_multiplier: 1.65,
             vad_sustain_ratio: 0.72,
-            vad_start_frames: 3,
+            vad_start_frames: 2,
             vad_silence_ms: 600,
-            vad_min_speech_ms: 280,
+            vad_min_speech_ms: 220,
             vad_max_speech_ms: 6000,
             vad_preroll_ms: 500,
             mic_warmup_s: 0.8,
@@ -373,6 +373,14 @@ pub struct RobotConfig {
     pub chat_react_silent: bool,
     pub chat_react_cooldown_s: f64,
     pub chat_react_min_chars: usize,
+    pub tof_socket_path: String,
+    pub track_face_threshold: f32,
+    pub eye_track_max_s: f64,
+    pub eye_close_shy_mm: f64,
+    pub come_to_me_max_s: f64,
+    pub come_stop_tof_mm: f64,
+    pub come_slow_tof_mm: f64,
+    pub come_stop_face_h: f32,
 }
 
 impl Default for RobotConfig {
@@ -402,6 +410,14 @@ impl Default for RobotConfig {
             chat_react_silent: false,
             chat_react_cooldown_s: 6.0,
             chat_react_min_chars: 3,
+            tof_socket_path: "/run/tofd/tof.sock".into(),
+            track_face_threshold: 0.55,
+            eye_track_max_s: 90.0,
+            eye_close_shy_mm: 220.0,
+            come_to_me_max_s: 15.0,
+            come_stop_tof_mm: 420.0,
+            come_slow_tof_mm: 650.0,
+            come_stop_face_h: 0.38,
         }
     }
 }
@@ -663,6 +679,10 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
         env.f64("ROBOT_CHAT_REACT_COOLDOWN_S", cfg.robot.chat_react_cooldown_s);
     cfg.robot.chat_react_min_chars =
         env.usize("ROBOT_CHAT_REACT_MIN_CHARS", cfg.robot.chat_react_min_chars);
+    cfg.robot.tof_socket_path = env.string("ROBOT_TOF_SOCKET_PATH", cfg.robot.tof_socket_path.clone());
+    cfg.robot.eye_track_max_s = env.f64("ROBOT_EYE_TRACK_MAX_S", cfg.robot.eye_track_max_s);
+    cfg.robot.come_to_me_max_s = env.f64("ROBOT_COME_TO_ME_MAX_S", cfg.robot.come_to_me_max_s);
+    cfg.robot.come_stop_tof_mm = env.f64("ROBOT_COME_STOP_TOF_MM", cfg.robot.come_stop_tof_mm);
 
     cfg.server.enabled = env.bool("HTTP_SERVER_ENABLED", cfg.server.enabled);
     cfg.server.host = env.string("HTTP_SERVER_HOST", cfg.server.host.clone());
@@ -737,7 +757,7 @@ mod tests {
         let empty_env = tmp.path().join(".env");
         let cfg = load_config(Some(&path), Some(&empty_env)).unwrap();
         assert_eq!(cfg.audio.mic_capture_channel, "right");
-        assert_eq!(cfg.audio.mic_pga_volume, 74);
+        assert_eq!(cfg.audio.mic_pga_volume, 82);
         assert_eq!(cfg.lounge.current_lounge, "V17");
         assert_eq!(cfg.server.port, 8095);
         assert_eq!(cfg.agent.vl_model, "qwen3-vl-plus");

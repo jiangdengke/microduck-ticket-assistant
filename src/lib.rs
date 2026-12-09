@@ -9,3 +9,4 @@ pub mod pipeline;
 pub mod robot;
 pub mod server;
 pub mod tts;
+pub mod vision;

@@ -123,12 +123,17 @@ microduck-ticket-assistant/
 │   ├── robot/
 │   │   ├── mod.rs                    # robotd Unix Socket RPC + padd 输入/嘴巴租约 + ActionGate + 连招编排 + 对口型
 │   │   ├── choreography.rs           # 自定义平滑关键帧编排动作（鞠躬欢迎 / 左右张望 / 害羞 / 跳舞扭屁股 / 嘲讽·你过来啊）
+│   │   ├── tracker.rs                # 视觉伺服引擎：眼神追踪 EyeTrack + 喊小鸭过来 ComeToMe（ToF + 视觉双保险刹车）
 │   │   └── router.rs                 # OpenAI 兼容 Function Calling 语音动作路由器（qwen-flash / deepseek 等）
-│   ├── server.rs                     # axum 局域网 HTTP 控制与调试接口 (:8095)
+│   ├── vision/
+│   │   └── face.rs                   # 内嵌 YuNet ONNX (227KB) 本地实时人脸检测与目标平滑锁定
+│   ├── server.rs                     # axum 局域网 HTTP 控制与调试接口 (:8095，含 /robot/track/*)
 │   ├── hardware/
-│   │   ├── microphone.rs             # HAT 右声道采集 + OrtSileroVad/能量双后端 VAD + 回声抑制
+│   │   ├── denoise.rs                # 纯 Rust 256 点 STFT + Ephraim-Malah 维纳滤波实时降噪（压制舵机/风扇稳态噪声）
+│   │   ├── microphone.rs             # HAT 右声道双通道 HPF 采集 + 实时频域降噪 + Silero VAD + 回声抑制
 │   │   ├── speaker.rs                # Symphonia MP3 内存解码 + aplay 播放 + 柔音提示音合成
-│   │   └── camera.rs                 # mediad 按需唤醒租约 + media.sock 测光 + 转正 PNG 抓拍
+│   │   ├── tof.rs                    # 头部 VL53L5CX 8×8 激光 ToF 测距流客户端 (/run/tofd/tof.sock, 15Hz)
+│   │   └── camera.rs                 # mediad 按需唤醒租约 + media.sock 原始 UYVY 高速取帧 + 转正 PNG 抓拍
 │   ├── asr/
 │   │   ├── mod.rs                    # ASREngine trait 与关键词匹配器
 │   │   └── aliyun.rs                 # 阿里云百炼 qwen3-omni-flash 流式 SSE 语音转写

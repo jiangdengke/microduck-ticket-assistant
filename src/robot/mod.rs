@@ -3,6 +3,7 @@
 
 pub mod choreography;
 pub mod router;
+pub mod tracker;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,6 +28,10 @@ use crate::config::RobotConfig;
 
 pub use choreography::{CUSTOM_ACTIONS, CustomActionSpec, find_custom_action, sample_custom_action};
 pub use router::{ActionRouter, BailianActionRouter, RouteDecision};
+pub use tracker::{
+    OnTrackComplete, TrackMode, TrackOutcome, TrackerStatus, VisualTracker,
+    match_stop_tracking_phrase,
+};
 
 const HEAD_KEYS: &[&str] = &["neck_pitch", "head_pitch", "head_yaw", "head_roll"];
 const ALLOWED_EXPRESSIONS: &[&str] = &[
@@ -960,6 +965,27 @@ impl RobotCatalog {
         }
 
         tools.push(make_tool(
+            "start_eye_tracking",
+            "开启实时眼神追踪（盯人模式）：小鸭原地站定不动脚，开启摄像头持续锁定人脸并平滑转头注视（凑近还会害羞）。当用户说“看着我”“开启眼神追踪”“盯人模式”“盯着我看”时调用。",
+            json!({}),
+            vec![],
+        ));
+
+        tools.push(make_tool(
+            "come_to_me",
+            "视觉寻人并走到用户身边：开启摄像头寻找人脸，转向对准后迈步走过去，并由头顶激光 ToF 测距在安全距离（约 42cm）自动停步打招呼。当用户说“小鸭过来”“过来找我”“走到我身边来”“来我这儿”时调用。",
+            json!({}),
+            vec![],
+        ));
+
+        tools.push(make_tool(
+            "stop_tracking",
+            "停止当前正在进行的眼神追踪或过来找我任务，立刻停步并回正头部。当用户说“别看了”“关闭追踪”“退出眼神追踪”“不用过来了”时调用。",
+            json!({}),
+            vec![],
+        ));
+
+        tools.push(make_tool(
             "run_sequence",
             "按顺序连续执行多个小鸭动作连招（2~8 步），例如“先坐下再翻滚然后再坐下”、“先点头再往前走两步再转一圈”。单步动作直接调用单个工具；只有一句话明确要求连续做多个动作时才调用 run_sequence。从坐姿接翻滚/踢腿/行走时系统会自动先站稳再执行，也可显式加入 wait 停顿。",
             json!({
@@ -1393,7 +1419,44 @@ impl RobotActionGate {
         Err(RobotError::Denied(reason.to_owned()))
     }
 
-    async fn require_ready(&self) -> Result<RobotReadiness, RobotError> {
+    pub(crate) fn rpc(&self) -> &Arc<dyn RobotRpc> {
+        &self.rpc
+    }
+
+    pub(crate) fn action_lock(&self) -> &Mutex<()> {
+        &self.action_lock
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.sequence_cancel.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn clear_cancel(&self) {
+        self.sequence_cancel.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn ensure_standing_if_seated(
+        &self,
+        lease: &Option<PaddInputLease>,
+    ) -> Result<(), RobotError> {
+        let state = self.require_ready().await?;
+        let has_sit_toggle = self.catalog().skills.iter().any(|s| s.name == "sit_toggle");
+        if state.sitting == Some(true) && has_sit_toggle {
+            info!("当前为坐姿，视觉追踪前先自动执行 stand_up 起身");
+            let _ = self
+                .send_checked(
+                    "robot.head",
+                    json!({ "neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": 0.0 }),
+                )
+                .await;
+            self.run_model_skill("sit_toggle", Some("rise"), lease)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn require_ready(&self) -> Result<RobotReadiness, RobotError> {
         let state = self.readiness().await;
         if !state.connected {
             return Err(RobotError::Denied(
@@ -1413,7 +1476,7 @@ impl RobotActionGate {
         Ok(state)
     }
 
-    async fn acquire_lease_if_enabled(&self) -> Result<Option<PaddInputLease>, RobotError> {
+    pub(crate) async fn acquire_lease_if_enabled(&self) -> Result<Option<PaddInputLease>, RobotError> {
         if !self.config.padd_lease_enabled {
             return Ok(None);
         }
