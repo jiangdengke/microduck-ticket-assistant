@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1242.029 1059.5" width="1242.029" height="1059.5" style="--bg:#ffffff;--fg:#1f2328;--line:#d1d9e0;--accent:#0969da;--muted:#59636e;background:var(--bg)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400.315 1063.5" width="1400.315" height="1063.5" style="--bg:#ffffff;--fg:#1f2328;--line:#d1d9e0;--accent:#0969da;--muted:#59636e;background:var(--bg)">
 <style>
   @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap');
   text { font-family: 'Inter', system-ui, sans-serif; }
@@ -26,122 +26,127 @@
     <polygon points="8 0, 0 2.5, 8 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
   </marker>
 </defs>
-<g class="subgraph" data-id="S1" data-label="① 感知输入、实时降噪与意图路由">
-  <rect x="328.65475000000004" y="40" width="545.817" height="309.40000000000003" rx="0" ry="0" fill="var(--_group-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
-  <rect x="328.65475000000004" y="40" width="545.817" height="28" rx="0" ry="0" fill="var(--_group-hdr)" stroke="var(--_node-stroke)" stroke-width="1" />
-  <text x="340.65475000000004" y="54" font-size="12" font-weight="600" fill="var(--_text-sec)" dy="4.199999999999999">① 感知输入、实时降噪与意图路由</text>
+<g class="subgraph" data-id="S1" data-label="① 感知输入、实时降噪与三层路由">
+  <rect x="252.668" y="40" width="728.6244999999999" height="301.40000000000003" rx="0" ry="0" fill="var(--_group-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <rect x="252.668" y="40" width="728.6244999999999" height="28" rx="0" ry="0" fill="var(--_group-hdr)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="264.668" y="54" font-size="12" font-weight="600" fill="var(--_text-sec)" dy="4.199999999999999">① 感知输入、实时降噪与三层路由</text>
 </g>
 <g class="subgraph" data-id="S2" data-label="② 四大业务编排通道">
-  <rect x="40" y="469.70000000000005" width="1162.029" height="130.7" rx="0" ry="0" fill="var(--_group-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
-  <rect x="40" y="469.70000000000005" width="1162.029" height="28" rx="0" ry="0" fill="var(--_group-hdr)" stroke="var(--_node-stroke)" stroke-width="1" />
-  <text x="52" y="483.70000000000005" font-size="12" font-weight="600" fill="var(--_text-sec)" dy="4.199999999999999">② 四大业务编排通道</text>
+  <rect x="40" y="453.70000000000005" width="1320.315" height="130.7" rx="0" ry="0" fill="var(--_group-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <rect x="40" y="453.70000000000005" width="1320.315" height="28" rx="0" ry="0" fill="var(--_group-hdr)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="52" y="467.70000000000005" font-size="12" font-weight="600" fill="var(--_text-sec)" dy="4.199999999999999">② 四大业务编排通道</text>
 </g>
 <g class="subgraph" data-id="S3" data-label="③ 安全闸门与双路同步输出">
-  <rect x="68.65591666666666" y="720.7" width="636.96" height="130.7" rx="0" ry="0" fill="var(--_group-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
-  <rect x="68.65591666666666" y="720.7" width="636.96" height="28" rx="0" ry="0" fill="var(--_group-hdr)" stroke="var(--_node-stroke)" stroke-width="1" />
-  <text x="80.65591666666666" y="734.7" font-size="12" font-weight="600" fill="var(--_text-sec)" dy="4.199999999999999">③ 安全闸门与双路同步输出</text>
+  <rect x="294.4727499999999" y="696.7" width="673.42" height="166.7" rx="0" ry="0" fill="var(--_group-fill)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <rect x="294.4727499999999" y="696.7" width="673.42" height="28" rx="0" ry="0" fill="var(--_group-hdr)" stroke="var(--_node-stroke)" stroke-width="1" />
+  <text x="306.4727499999999" y="710.7" font-size="12" font-weight="600" fill="var(--_text-sec)" dy="4.199999999999999">③ 安全闸门与双路同步输出</text>
 </g>
-<polyline class="edge" data-from="Router" data-to="Ticket" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="机票词 / scan_ticket" points="459.48850000000004,333.40000000000003 459.48850000000004,375.40000000000003 234.11875,375.40000000000003 234.11875,451.70000000000005 152.9275,451.70000000000005 152.9275,513.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Router" data-to="Custom" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="自定义动作 / 连招" points="545.6835000000001,333.40000000000003 545.6835000000001,387.40000000000003 430.28200000000004,387.40000000000003 430.28200000000004,513.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Router" data-to="Track" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="看着我 / 过来找我" points="631.8785,333.40000000000003 631.8785,387.40000000000003 747.28,387.40000000000003 747.2800000000001,513.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Router" data-to="Native" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="表情 / 使能 / 聊天" points="718.0735,333.40000000000003 718.0735,375.40000000000003 953.2819999999999,375.40000000000003 953.2819999999999,451.70000000000005 1050.9399999999998,451.70000000000005 1050.9399999999998,513.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Ticket" data-to="Speech" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="152.9275,584.4000000000001 152.9275,702.7 167.649875,702.7 167.649875,702.7 182.37225,702.7 182.3722499999999,764.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Custom" data-to="Speech" data-style="dotted" data-arrow-start="false" data-arrow-end="true" data-label="欢迎 / 嘲讽台词" points="380.8063333333333,584.4000000000001 380.8063333333333,638.4000000000001 330.4474583333333,638.4000000000001 330.4474583333333,702.7 280.08858333333336,702.7 280.08858333333325,764.7" fill="none" stroke="var(--_line)" stroke-width="1" stroke-dasharray="4 4" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Custom" data-to="Gate" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="430.28200000000004,584.4000000000001 430.28200000000004,674.5500000000001 549.7104166666667,674.5500000000001 549.7104166666667,764.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Track" data-to="Gate" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="747.2800000000001,584.4000000000001 747.2800000000001,674.5500000000001 549.7104166666667,674.5500000000001 549.7104166666667,764.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Native" data-to="Gate" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="1050.9399999999998,584.4000000000001 1050.9399999999998,674.5500000000001 549.7104166666667,674.5500000000001 549.7104166666667,764.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Speech" data-to="RobotD" data-style="dotted" data-arrow-start="false" data-arrow-end="true" data-label="嘴部开度同步" points="231.2304166666666,835.4000000000001 231.2304166666666,953.7 331.1147499999999,953.7 331.1147499999999,965.7" fill="none" stroke="var(--_line)" stroke-width="1" stroke-dasharray="4 4" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Gate" data-to="RobotD" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="受控动作指令" points="549.7104166666666,835.4000000000001 549.7104166666666,953.7 449.82608333333326,953.7 449.82608333333326,965.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="Mic" data-to="ASR" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="714.8612499999999,137.8 714.8612499999999,181.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="ASR" data-to="Router" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="714.86125,235.60000000000002 714.86125,257.6 588.7810000000001,257.6 588.7810000000001,279.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
-<polyline class="edge" data-from="HTTP" data-to="Router" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="462.70075,235.60000000000002 462.70075,257.6 588.7810000000001,257.6 588.7810000000001,279.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Router" data-to="Ticket" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="机票词 / scan_ticket" points="469.9408,325.40000000000003 469.9408000000001,363.40000000000003 246.79125000000005,363.40000000000003 246.79125000000005,435.70000000000005 164.04250000000002,435.70000000000005 164.04250000000002,497.70000000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Router" data-to="Custom" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="自定义动作 / 连招" points="574.5126,325.40000000000003 574.5126,375.40000000000003 444.51200000000006,375.40000000000003 444.51200000000006,497.70000000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Router" data-to="Track" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="看着我 / 过来 / 跟着我" points="783.6561999999999,325.40000000000003 783.6561999999999,363.40000000000003 1061.8080000000002,363.40000000000003 1061.8080000000002,435.70000000000005 1184.7730000000001,435.70000000000005 1184.773,497.70000000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Router" data-to="Native" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="唤醒对话 / 动作 / 使能" points="679.0844,325.40000000000003 679.0844,375.40000000000003 809.085,375.40000000000003 809.085,497.70000000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Ticket" data-to="Speech" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="164.0425,568.4000000000001 164.04250000000002,678.7 213.63908333333336,678.7 213.63908333333336,678.7 383.75999999999993,678.7 383.75999999999993,776.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Custom" data-to="Speech" data-style="dotted" data-arrow-start="false" data-arrow-end="true" data-label="欢迎 / 嘲讽台词" points="395.03633333333335,568.4000000000001 395.0363333333333,678.7 457.0472499999999,678.7 457.0472499999999,776.7" fill="none" stroke="var(--_line)" stroke-width="1" stroke-dasharray="4 4" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Native" data-to="Speech" data-style="dotted" data-arrow-start="false" data-arrow-end="true" data-label="口语回复 / 唤醒应答" points="745.0363333333335,568.4000000000001 745.0363333333332,678.7 624.512,678.7 624.512,752.7 530.3344999999999,752.7 530.3344999999999,776.7" fill="none" stroke="var(--_line)" stroke-width="1" stroke-dasharray="4 4" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Custom" data-to="Gate" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="444.51200000000006,568.4000000000001 444.51200000000006,672.5500000000001 789.7572499999999,672.5500000000001 789.7572499999999,776.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Track" data-to="Gate" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="1184.773,568.4000000000001 1184.773,672.5500000000001 789.7572499999999,672.5500000000001 789.7572499999999,776.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Native" data-to="Gate" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="809.085,568.4000000000001 809.085,672.5500000000001 789.7572499999999,672.5500000000001 789.7572499999999,776.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Speech" data-to="RobotD" data-style="dotted" data-arrow-start="false" data-arrow-end="true" data-label="嘴部开度同步" points="457.0472499999999,847.4000000000001 457.0472499999999,957.7 564.0465833333333,957.7 564.0465833333333,969.7" fill="none" stroke="var(--_line)" stroke-width="1" stroke-dasharray="4 4" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Gate" data-to="RobotD" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="受控动作指令" points="789.7572499999999,847.4000000000001 789.7572499999999,957.7 682.7579166666665,957.7 682.7579166666665,969.7" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Mic" data-to="ASR" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="456.73850000000004,137.8 456.73850000000004,177.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ASR" data-to="Router" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="456.7385,231.60000000000002 456.7385,251.60000000000002 626.7985,251.60000000000002 626.7985,271.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="HTTP" data-to="Router" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="796.8585,231.60000000000002 796.8585,251.60000000000002 626.7985,251.60000000000002 626.7985,271.6" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
 <g class="edge-label" data-from="Router" data-to="Ticket" data-label="机票词 / scan_ticket">
-  <rect x="176.61875" y="394.40000000000003" width="114.47200000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
-  <text x="233.85475000000002" y="409.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">机票词 / scan_ticket</text>
+  <rect x="189.29125000000005" y="382.40000000000003" width="114.47200000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="246.52725000000007" y="397.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">机票词 / scan_ticket</text>
 </g>
 <g class="edge-label" data-from="Router" data-to="Custom" data-label="自定义动作 / 连招">
-  <rect x="376.28200000000004" y="394.40000000000003" width="107.34400000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
-  <text x="429.95400000000006" y="409.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">自定义动作 / 连招</text>
+  <rect x="390.51200000000006" y="382.40000000000003" width="107.34400000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="444.1840000000001" y="397.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">自定义动作 / 连招</text>
 </g>
-<g class="edge-label" data-from="Router" data-to="Track" data-label="看着我 / 过来找我">
-  <rect x="693.28" y="394.40000000000003" width="107.34400000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
-  <text x="746.952" y="409.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">看着我 / 过来找我</text>
+<g class="edge-label" data-from="Router" data-to="Track" data-label="看着我 / 过来 / 跟着我">
+  <rect x="998.8080000000003" y="382.40000000000003" width="125.75800000000004" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="1061.6870000000004" y="397.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">看着我 / 过来 / 跟着我</text>
 </g>
-<g class="edge-label" data-from="Router" data-to="Native" data-label="表情 / 使能 / 聊天">
-  <rect x="902.2819999999999" y="394.40000000000003" width="101.99800000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
-  <text x="953.281" y="409.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">表情 / 使能 / 聊天</text>
+<g class="edge-label" data-from="Router" data-to="Native" data-label="唤醒对话 / 动作 / 使能">
+  <rect x="746.085" y="382.40000000000003" width="125.75800000000004" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="808.964" y="397.55" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">唤醒对话 / 动作 / 使能</text>
 </g>
 <g class="edge-label" data-from="Custom" data-to="Speech" data-label="欢迎 / 嘲讽台词">
-  <rect x="282.4474583333334" y="645.4000000000001" width="95.46400000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
-  <text x="330.1794583333334" y="660.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">欢迎 / 嘲讽台词</text>
+  <rect x="347.0363333333333" y="625.4000000000001" width="95.46400000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="394.7683333333333" y="640.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">欢迎 / 嘲讽台词</text>
+</g>
+<g class="edge-label" data-from="Native" data-to="Speech" data-label="口语回复 / 唤醒应答">
+  <rect x="685.0363333333332" y="625.4000000000001" width="119.22400000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="744.6483333333332" y="640.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">口语回复 / 唤醒应答</text>
 </g>
 <g class="edge-label" data-from="Speech" data-to="RobotD" data-label="嘴部开度同步">
-  <rect x="186.7304166666666" y="896.4000000000001" width="88.93" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
-  <text x="231.1954166666666" y="911.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">嘴部开度同步</text>
+  <rect x="412.54724999999996" y="904.4000000000001" width="88.93" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="457.01225" y="919.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">嘴部开度同步</text>
 </g>
 <g class="edge-label" data-from="Gate" data-to="RobotD" data-label="受控动作指令">
-  <rect x="505.21041666666656" y="896.4000000000001" width="88.93" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
-  <text x="549.6754166666666" y="911.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">受控动作指令</text>
+  <rect x="745.2572499999999" y="904.4000000000001" width="88.93" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="789.7222499999999" y="919.5500000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">受控动作指令</text>
 </g>
 <g class="node" data-id="RobotD" data-label="robotd 实体驱动（/run/robotd.sock）
 全身舵机 · 头部 4 轴 · 鸭嘴同步 · 步态与技能执行" data-shape="stadium">
-  <rect x="212.40341666666663" y="965.7" width="356.134" height="53.800000000000004" rx="26.900000000000002" ry="26.900000000000002" fill="#fff7ed" stroke="#f97316" stroke-width="0.75" />
-  <text x="390.47041666666667" y="992.6" text-anchor="middle" font-size="13" font-weight="500" fill="#7c2d12"><tspan x="390.47041666666667" dy="-3.9000000000000012">robotd 实体驱动（/run/robotd.sock）</tspan><tspan x="390.47041666666667" dy="16.900000000000002">全身舵机 · 头部 4 轴 · 鸭嘴同步 · 步态与技能执行</tspan></text>
+  <rect x="445.33524999999986" y="969.7" width="356.134" height="53.800000000000004" rx="26.900000000000002" ry="26.900000000000002" fill="#fff7ed" stroke="#f97316" stroke-width="0.75" />
+  <text x="623.4022499999999" y="996.6" text-anchor="middle" font-size="13" font-weight="500" fill="#7c2d12"><tspan x="623.4022499999999" dy="-3.9000000000000012">robotd 实体驱动（/run/robotd.sock）</tspan><tspan x="623.4022499999999" dy="16.900000000000002">全身舵机 · 头部 4 轴 · 鸭嘴同步 · 步态与技能执行</tspan></text>
 </g>
 <g class="node" data-id="Mic" data-label="HAT 麦克风 + STFT 降噪 + Silero VAD
-右声道 HPF · 维纳滤波压噪 · 远场收音" data-shape="rectangle">
-  <rect x="571.2507499999999" y="84" width="287.221" height="53.800000000000004" rx="0" ry="0" fill="#eff6ff" stroke="#3b82f6" stroke-width="0.75" />
-  <text x="714.8612499999999" y="110.9" text-anchor="middle" font-size="13" font-weight="500" fill="#1e3a8a"><tspan x="714.8612499999999" dy="-3.9000000000000012">HAT 麦克风 + STFT 降噪 + Silero VAD</tspan><tspan x="714.8612499999999" dy="16.900000000000002">右声道 HPF · 维纳滤波压噪 · 远场收音</tspan></text>
+右声道 HPF · 维纳滤波压噪 · 行走步态动态抗噪门限" data-shape="rectangle">
+  <rect x="268.668" y="84" width="376.141" height="53.800000000000004" rx="0" ry="0" fill="#eff6ff" stroke="#3b82f6" stroke-width="0.75" />
+  <text x="456.73850000000004" y="110.9" text-anchor="middle" font-size="13" font-weight="500" fill="#1e3a8a"><tspan x="456.73850000000004" dy="-3.9000000000000012">HAT 麦克风 + STFT 降噪 + Silero VAD</tspan><tspan x="456.73850000000004" dy="16.900000000000002">右声道 HPF · 维纳滤波压噪 · 行走步态动态抗噪门限</tspan></text>
 </g>
 <g class="node" data-id="ASR" data-label="阿里云百炼 ASR
-qwen3-omni-flash 热词转写" data-shape="rectangle">
-  <rect x="612.74675" y="181.8" width="204.229" height="53.800000000000004" rx="0" ry="0" fill="#eff6ff" stroke="#3b82f6" stroke-width="0.75" />
-  <text x="714.86125" y="208.70000000000002" text-anchor="middle" font-size="13" font-weight="500" fill="#1e3a8a"><tspan x="714.86125" dy="-3.9000000000000012">阿里云百炼 ASR</tspan><tspan x="714.86125" dy="16.900000000000002">qwen3-omni-flash 热词转写</tspan></text>
+qwen3-omni-flash 转写 · 1 槽排队防丢指令" data-shape="rectangle">
+  <rect x="309.0525" y="177.8" width="295.37199999999996" height="53.800000000000004" rx="0" ry="0" fill="#eff6ff" stroke="#3b82f6" stroke-width="0.75" />
+  <text x="456.7385" y="204.70000000000002" text-anchor="middle" font-size="13" font-weight="500" fill="#1e3a8a"><tspan x="456.7385" dy="-3.9000000000000012">阿里云百炼 ASR</tspan><tspan x="456.7385" dy="16.900000000000002">qwen3-omni-flash 转写 · 1 槽排队防丢指令</tspan></text>
 </g>
 <g class="node" data-id="HTTP" data-label="局域网 HTTP :8095
-/trigger · /robot/* · /robot/track/*" data-shape="rectangle">
-  <rect x="344.65475000000004" y="181.8" width="236.09199999999996" height="53.800000000000004" rx="0" ry="0" fill="#eff6ff" stroke="#3b82f6" stroke-width="0.75" />
-  <text x="462.70075" y="208.70000000000002" text-anchor="middle" font-size="13" font-weight="500" fill="#1e3a8a"><tspan x="462.70075" dy="-3.9000000000000012">局域网 HTTP :8095</tspan><tspan x="462.70075" dy="16.900000000000002">/trigger · /robot/* · /robot/track/*</tspan></text>
+/frame · /speak · /trigger · /robot/* · /robot/track/*" data-shape="rectangle">
+  <rect x="628.4245000000001" y="177.8" width="336.86799999999994" height="53.800000000000004" rx="0" ry="0" fill="#eff6ff" stroke="#3b82f6" stroke-width="0.75" />
+  <text x="796.8585" y="204.70000000000002" text-anchor="middle" font-size="13" font-weight="500" fill="#1e3a8a"><tspan x="796.8585" dy="-3.9000000000000012">局域网 HTTP :8095</tspan><tspan x="796.8585" dy="16.900000000000002">/frame · /speak · /trigger · /robot/* · /robot/track/*</tspan></text>
 </g>
-<g class="node" data-id="Router" data-label="双层意图路由
-0ms 快捷急停 / 机票词 + Function Calling（deepseek-v4.1-flash）" data-shape="stadium">
-  <rect x="373.2935000000001" y="279.6" width="430.97499999999985" height="53.800000000000004" rx="26.900000000000002" ry="26.900000000000002" fill="#eef2ff" stroke="#4f46e5" stroke-width="0.75" />
-  <text x="588.7810000000001" y="306.5" text-anchor="middle" font-size="13" font-weight="500" fill="#312e81"><tspan x="588.7810000000001" dy="-3.9000000000000012">双层意图路由</tspan><tspan x="588.7810000000001" dy="16.900000000000002">0ms 快捷急停 / 机票词 + Function Calling（deepseek-v4.1-flash）</tspan></text>
+<g class="node" data-id="Router" data-label="三层意图路由（0ms 拦截直通 + 快速大模型）
+待机静默拦截 · 25s 唤醒对话窗口 · 0ms 高频/追问直通 · qwen-flash 多轮路由" data-shape="stadium">
+  <rect x="365.369" y="271.6" width="522.8589999999999" height="53.800000000000004" rx="26.900000000000002" ry="26.900000000000002" fill="#eef2ff" stroke="#4f46e5" stroke-width="0.75" />
+  <text x="626.7985" y="298.5" text-anchor="middle" font-size="13" font-weight="500" fill="#312e81"><tspan x="626.7985" dy="-3.9000000000000012">三层意图路由（0ms 拦截直通 + 快速大模型）</tspan><tspan x="626.7985" dy="16.900000000000002">待机静默拦截 · 25s 唤醒对话窗口 · 0ms 高频/追问直通 · qwen-flash 多轮路由</tspan></text>
 </g>
 <g class="node" data-id="Ticket" data-label="机票视觉识别
-mediad 抓拍 → 视觉模型
+mediad 按需抓拍 → 视觉模型
 隐私话术 + V17 测距查表" data-shape="rectangle">
-  <rect x="56" y="513.7" width="193.855" height="70.7" rx="0" ry="0" fill="#f8fafc" stroke="#64748b" stroke-width="0.75" />
-  <text x="152.9275" y="549.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a"><tspan x="152.9275" dy="-12.350000000000001">机票视觉识别</tspan><tspan x="152.9275" dy="16.900000000000002">mediad 抓拍 → 视觉模型</tspan><tspan x="152.9275" dy="16.900000000000002">隐私话术 + V17 测距查表</tspan></text>
+  <rect x="56" y="497.70000000000005" width="216.08499999999998" height="70.7" rx="0" ry="0" fill="#f8fafc" stroke="#64748b" stroke-width="0.75" />
+  <text x="164.0425" y="533.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a"><tspan x="164.0425" dy="-12.350000000000001">机票视觉识别</tspan><tspan x="164.0425" dy="16.900000000000002">mediad 按需抓拍 → 视觉模型</tspan><tspan x="164.0425" dy="16.900000000000002">隐私话术 + V17 测距查表</tspan></text>
 </g>
 <g class="node" data-id="Custom" data-label="自定义全身编排 &amp; 多步连招
 鞠躬欢迎 · 跳舞 · 张望 · 害羞 · 你过来啊
 run_sequence 自动起坐衔接" data-shape="rectangle">
-  <rect x="281.855" y="513.7" width="296.854" height="70.7" rx="0" ry="0" fill="#f8fafc" stroke="#64748b" stroke-width="0.75" />
-  <text x="430.28200000000004" y="549.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a"><tspan x="430.28200000000004" dy="-12.350000000000001">自定义全身编排 &amp; 多步连招</tspan><tspan x="430.28200000000004" dy="16.900000000000002">鞠躬欢迎 · 跳舞 · 张望 · 害羞 · 你过来啊</tspan><tspan x="430.28200000000004" dy="16.900000000000002">run_sequence 自动起坐衔接</tspan></text>
+  <rect x="296.08500000000004" y="497.70000000000005" width="296.854" height="70.7" rx="0" ry="0" fill="#f8fafc" stroke="#64748b" stroke-width="0.75" />
+  <text x="444.51200000000006" y="533.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a"><tspan x="444.51200000000006" dy="-12.350000000000001">自定义全身编排 &amp; 多步连招</tspan><tspan x="444.51200000000006" dy="16.900000000000002">鞠躬欢迎 · 跳舞 · 张望 · 害羞 · 你过来啊</tspan><tspan x="444.51200000000006" dy="16.900000000000002">run_sequence 自动起坐衔接</tspan></text>
 </g>
-<g class="node" data-id="Track" data-label="视觉追踪与激光寻人
-YuNet 人脸检测 · 眼神追踪 EyeTrack
-喊小鸭过来 · 8×8 ToF 安全刹车" data-shape="rectangle">
-  <rect x="610.7090000000001" y="513.7" width="273.142" height="70.7" rx="0" ry="0" fill="#f8fafc" stroke="#64748b" stroke-width="0.75" />
-  <text x="747.2800000000001" y="549.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a"><tspan x="747.2800000000001" dy="-12.350000000000001">视觉追踪与激光寻人</tspan><tspan x="747.2800000000001" dy="16.900000000000002">YuNet 人脸检测 · 眼神追踪 EyeTrack</tspan><tspan x="747.2800000000001" dy="16.900000000000002">喊小鸭过来 · 8×8 ToF 安全刹车</tspan></text>
+<g class="node" data-id="Track" data-label="视觉追踪、寻人与持续跟随
+YuNet 人脸（眼神追踪 / 过来找我）
+NanoDet-Plus-m 320 人体 + 14Hz ToF 持续跟随" data-shape="rectangle">
+  <rect x="1025.231" y="497.70000000000005" width="319.08399999999995" height="70.7" rx="0" ry="0" fill="#f8fafc" stroke="#64748b" stroke-width="0.75" />
+  <text x="1184.773" y="533.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a"><tspan x="1184.773" dy="-12.350000000000001">视觉追踪、寻人与持续跟随</tspan><tspan x="1184.773" dy="16.900000000000002">YuNet 人脸（眼神追踪 / 过来找我）</tspan><tspan x="1184.773" dy="16.900000000000002">NanoDet-Plus-m 320 人体 + 14Hz ToF 持续跟随</tspan></text>
 </g>
-<g class="node" data-id="Native" data-label="官方动作 · 使能 · 聊天附和
-13 表情 / 7 技能 · 脱离手柄使能 / 卸力
-chat_react 日常聊天无声微表情" data-shape="rectangle">
-  <rect x="915.8509999999999" y="513.7" width="270.178" height="70.7" rx="0" ry="0" fill="#f8fafc" stroke="#64748b" stroke-width="0.75" />
-  <text x="1050.9399999999998" y="549.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a"><tspan x="1050.9399999999998" dy="-12.350000000000001">官方动作 · 使能 · 聊天附和</tspan><tspan x="1050.9399999999998" dy="16.900000000000002">13 表情 / 7 技能 · 脱离手柄使能 / 卸力</tspan><tspan x="1050.9399999999998" dy="16.900000000000002">chat_react 日常聊天无声微表情</tspan></text>
+<g class="node" data-id="Native" data-label="自然对话 · 官方动作 · 使能控制
+reply_and_react 开口拌嘴 + 6 轮记忆 + 预热「在呢！」
+13 表情 / 7 技能 · 同音使能 / 0ms 急停卸力" data-shape="rectangle">
+  <rect x="616.9390000000001" y="497.70000000000005" width="384.292" height="70.7" rx="0" ry="0" fill="#f8fafc" stroke="#64748b" stroke-width="0.75" />
+  <text x="809.085" y="533.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#0f172a"><tspan x="809.085" dy="-12.350000000000001">自然对话 · 官方动作 · 使能控制</tspan><tspan x="809.085" dy="16.900000000000002">reply_and_react 开口拌嘴 + 6 轮记忆 + 预热「在呢！」</tspan><tspan x="809.085" dy="16.900000000000002">13 表情 / 7 技能 · 同音使能 / 0ms 急停卸力</tspan></text>
 </g>
 <g class="node" data-id="Speech" data-label="语音播报 + 实时张嘴对口型
 Edge-TTS（单次音色覆盖）/ CosyVoice
 RMS 音量包络驱动鸭嘴 · 播报抑制收音" data-shape="rectangle">
-  <rect x="84.65591666666666" y="764.7" width="293.149" height="70.7" rx="0" ry="0" fill="#ecfdf5" stroke="#10b981" stroke-width="0.75" />
-  <text x="231.23041666666666" y="800.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#064e3b"><tspan x="231.23041666666666" dy="-12.350000000000001">语音播报 + 实时张嘴对口型</tspan><tspan x="231.23041666666666" dy="16.900000000000002">Edge-TTS（单次音色覆盖）/ CosyVoice</tspan><tspan x="231.23041666666666" dy="16.900000000000002">RMS 音量包络驱动鸭嘴 · 播报抑制收音</tspan></text>
+  <rect x="310.4727499999999" y="776.7" width="293.149" height="70.7" rx="0" ry="0" fill="#ecfdf5" stroke="#10b981" stroke-width="0.75" />
+  <text x="457.0472499999999" y="812.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#064e3b"><tspan x="457.0472499999999" dy="-12.350000000000001">语音播报 + 实时张嘴对口型</tspan><tspan x="457.0472499999999" dy="16.900000000000002">Edge-TTS（单次音色覆盖）/ CosyVoice</tspan><tspan x="457.0472499999999" dy="16.900000000000002">RMS 音量包络驱动鸭嘴 · 播报抑制收音</tspan></text>
 </g>
 <g class="node" data-id="Gate" data-label="ActionGate 安全闸门 + 传感器租约
-HOME / 力矩校验 · padd 手柄优先抢断
+HOME / 力矩校验 · padd 动态租约与手柄抢断
 /run/padd/ai-input &amp; ai-mouth · tofd 15Hz" data-shape="rectangle">
-  <rect x="409.80491666666666" y="764.7" width="279.811" height="70.7" rx="0" ry="0" fill="#ecfdf5" stroke="#10b981" stroke-width="0.75" />
-  <text x="549.7104166666667" y="800.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#064e3b"><tspan x="549.7104166666667" dy="-12.350000000000001">ActionGate 安全闸门 + 传感器租约</tspan><tspan x="549.7104166666667" dy="16.900000000000002">HOME / 力矩校验 · padd 手柄优先抢断</tspan><tspan x="549.7104166666667" dy="16.900000000000002">/run/padd/ai-input &amp; ai-mouth · tofd 15Hz</tspan></text>
+  <rect x="627.6217499999999" y="776.7" width="324.27099999999996" height="70.7" rx="0" ry="0" fill="#ecfdf5" stroke="#10b981" stroke-width="0.75" />
+  <text x="789.7572499999999" y="812.0500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="#064e3b"><tspan x="789.7572499999999" dy="-12.350000000000001">ActionGate 安全闸门 + 传感器租约</tspan><tspan x="789.7572499999999" dy="16.900000000000002">HOME / 力矩校验 · padd 动态租约与手柄抢断</tspan><tspan x="789.7572499999999" dy="16.900000000000002">/run/padd/ai-input &amp; ai-mouth · tofd 15Hz</tspan></text>
 </g>
 </svg>

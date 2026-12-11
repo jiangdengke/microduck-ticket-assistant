@@ -1,21 +1,21 @@
 flowchart TD
-    subgraph S1["① 感知输入、实时降噪与意图路由"]
-        Mic["HAT 麦克风 + STFT 降噪 + Silero VAD<br/>右声道 HPF · 维纳滤波压噪 · 远场收音"]
-        ASR["阿里云百炼 ASR<br/>qwen3-omni-flash 热词转写"]
-        HTTP["局域网 HTTP :8095<br/>/trigger · /robot/* · /robot/track/*"]
-        Router(["双层意图路由<br/>0ms 快捷急停 / 机票词 + Function Calling（deepseek-v4.1-flash）"])
+    subgraph S1["① 感知输入、实时降噪与三层路由"]
+        Mic["HAT 麦克风 + STFT 降噪 + Silero VAD<br/>右声道 HPF · 维纳滤波压噪 · 行走步态动态抗噪门限"]
+        ASR["阿里云百炼 ASR<br/>qwen3-omni-flash 转写 · 1 槽排队防丢指令"]
+        HTTP["局域网 HTTP :8095<br/>/frame · /speak · /trigger · /robot/* · /robot/track/*"]
+        Router(["三层意图路由（0ms 拦截直通 + 快速大模型）<br/>待机静默拦截 · 25s 唤醒对话窗口 · 0ms 高频/追问直通 · qwen-flash 多轮路由"])
     end
 
     subgraph S2["② 四大业务编排通道"]
-        Ticket["机票视觉识别<br/>mediad 抓拍 → 视觉模型<br/>隐私话术 + V17 测距查表"]
+        Ticket["机票视觉识别<br/>mediad 按需抓拍 → 视觉模型<br/>隐私话术 + V17 测距查表"]
         Custom["自定义全身编排 & 多步连招<br/>鞠躬欢迎 · 跳舞 · 张望 · 害羞 · 你过来啊<br/>run_sequence 自动起坐衔接"]
-        Track["视觉追踪与激光寻人<br/>YuNet 人脸检测 · 眼神追踪 EyeTrack<br/>喊小鸭过来 · 8×8 ToF 安全刹车"]
-        Native["官方动作 · 使能 · 聊天附和<br/>13 表情 / 7 技能 · 脱离手柄使能 / 卸力<br/>chat_react 日常聊天无声微表情"]
+        Track["视觉追踪、寻人与持续跟随<br/>YuNet 人脸（眼神追踪 / 过来找我）<br/>NanoDet-Plus-m 320 人体 + 14Hz ToF 持续跟随"]
+        Native["自然对话 · 官方动作 · 使能控制<br/>reply_and_react 开口拌嘴 + 6 轮记忆 + 预热「在呢！」<br/>13 表情 / 7 技能 · 同音使能 / 0ms 急停卸力"]
     end
 
     subgraph S3["③ 安全闸门与双路同步输出"]
         Speech["语音播报 + 实时张嘴对口型<br/>Edge-TTS（单次音色覆盖）/ CosyVoice<br/>RMS 音量包络驱动鸭嘴 · 播报抑制收音"]
-        Gate["ActionGate 安全闸门 + 传感器租约<br/>HOME / 力矩校验 · padd 手柄优先抢断<br/>/run/padd/ai-input & ai-mouth · tofd 15Hz"]
+        Gate["ActionGate 安全闸门 + 传感器租约<br/>HOME / 力矩校验 · padd 动态租约与手柄抢断<br/>/run/padd/ai-input & ai-mouth · tofd 15Hz"]
     end
 
     RobotD(["robotd 实体驱动（/run/robotd.sock）<br/>全身舵机 · 头部 4 轴 · 鸭嘴同步 · 步态与技能执行"])
@@ -25,11 +25,12 @@ flowchart TD
 
     Router -- "机票词 / scan_ticket" --> Ticket
     Router -- "自定义动作 / 连招" --> Custom
-    Router -- "看着我 / 过来找我" --> Track
-    Router -- "表情 / 使能 / 聊天" --> Native
+    Router -- "看着我 / 过来 / 跟着我" --> Track
+    Router -- "唤醒对话 / 动作 / 使能" --> Native
 
     Ticket --> Speech
     Custom -. "欢迎 / 嘲讽台词" .-> Speech
+    Native -. "口语回复 / 唤醒应答" .-> Speech
     Custom --> Gate
     Track --> Gate
     Native --> Gate
