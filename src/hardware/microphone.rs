@@ -547,6 +547,16 @@ impl AdaptiveEnergyVAD {
         now: Option<f64>,
         suppressed: bool,
     ) -> (AudioLevel, Option<SpeechSegment>) {
+        self.process_with_guard(pcm16, now, suppressed, false)
+    }
+
+    pub fn process_with_guard(
+        &mut self,
+        pcm16: &[u8],
+        now: Option<f64>,
+        suppressed: bool,
+        motion_noise_guard: bool,
+    ) -> (AudioLevel, Option<SpeechSegment>) {
         let ts = now.unwrap_or_else(unix_now_f64);
         let (rms, peak, dbfs) = measure_pcm16(pcm16);
 
@@ -575,7 +585,7 @@ impl AdaptiveEnergyVAD {
             return (level, None);
         }
 
-        let start_thresh = self.threshold();
+        let mut start_thresh = self.threshold();
         let keep_thresh = self.sustain_threshold();
         let use_silero = self.silero.is_some();
         let (win_prob, win_ran) = if use_silero {
@@ -588,8 +598,16 @@ impl AdaptiveEnergyVAD {
         } else {
             None
         };
-        let start_prob = self.config.vad_speech_prob_start;
-        let sustain_prob = self.config.vad_speech_prob_sustain;
+        let mut start_prob = self.config.vad_speech_prob_start;
+        let mut sustain_prob = self.config.vad_speech_prob_sustain;
+        if motion_noise_guard {
+            // While the duck's legs are actively stepping/turning, tighten VAD onset slightly
+            // so rhythmic footstep thuds & servo clacks don't spam empty ASR requests, while
+            // crisp human voice commands ("停下 / 别跟了 / 卸力", prob ~0.85-0.98) still pass immediately.
+            start_prob = (start_prob + 0.22).min(0.76);
+            sustain_prob = (sustain_prob + 0.14).min(0.45);
+            start_thresh = (start_thresh * 2.5).max(0.012);
+        }
 
         let mut segment = None;
         if !self.in_speech {
@@ -652,7 +670,7 @@ impl AdaptiveEnergyVAD {
                 self.reset(use_silero);
 
                 let min_windows = if use_silero {
-                    self.config.vad_min_speech_chunks
+                    self.config.vad_min_speech_chunks + usize::from(motion_noise_guard) * 2
                 } else {
                     0
                 };
@@ -713,6 +731,8 @@ pub trait MicrophoneProvider: Send + Sync {
     async fn stop(&self);
     fn begin_suppress(&self);
     fn end_suppress(&self, cooldown_s: Option<f64>);
+    /// Tighten VAD onset while the robot is actively stepping/turning to suppress footstep noise.
+    fn set_motion_noise_guard(&self, _active: bool) {}
     async fn record_once(&self, seconds: f64) -> Result<SpeechSegment, MicrophoneError>;
 }
 
@@ -736,6 +756,7 @@ pub struct MicrophoneStream {
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
     suppress: Arc<StdMutex<SuppressState>>,
+    motion_guard: Arc<AtomicBool>,
     latest_level: Arc<RwLock<Option<AudioLevel>>>,
     latest_segment: Arc<RwLock<Option<SpeechSegment>>>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -780,6 +801,7 @@ impl MicrophoneStream {
                 warmup_calibrate_after: None,
                 warmup_until: None,
             })),
+            motion_guard: Arc::new(AtomicBool::new(false)),
             latest_level: Arc::new(RwLock::new(None)),
             latest_segment: Arc::new(RwLock::new(None)),
             task: Mutex::new(None),
@@ -885,6 +907,7 @@ impl MicrophoneProvider for MicrophoneStream {
         let stop_flag = self.stop_flag.clone();
         let stop_notify = self.stop_notify.clone();
         let suppress = self.suppress.clone();
+        let motion_guard = self.motion_guard.clone();
         let latest_level = self.latest_level.clone();
         let latest_segment = self.latest_segment.clone();
 
@@ -1008,7 +1031,9 @@ impl MicrophoneProvider for MicrophoneStream {
                         if calibrating {
                             vad.calibrate_noise(&clean_frame);
                         }
-                        let (level, maybe_seg) = vad.process(&clean_frame, None, suppressed);
+                        let motion_active = motion_guard.load(Ordering::Relaxed);
+                        let (level, maybe_seg) =
+                            vad.process_with_guard(&clean_frame, None, suppressed, motion_active);
                         if let Ok(mut w) = latest_level.write() {
                             *w = Some(level);
                         }
@@ -1080,6 +1105,10 @@ impl MicrophoneProvider for MicrophoneStream {
             let until = Instant::now() + Duration::from_secs_f64(delay);
             s.until = Some(s.until.map_or(until, |prev| prev.max(until)));
         }
+    }
+
+    fn set_motion_noise_guard(&self, active: bool) {
+        self.motion_guard.store(active, Ordering::Relaxed);
     }
 
     async fn record_once(&self, seconds: f64) -> Result<SpeechSegment, MicrophoneError> {

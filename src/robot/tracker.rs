@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::hardware::{CameraProvider, TofProvider, TofTarget};
 use crate::vision::{
-    FaceDetection, FaceDetector, PersonDetection, PersonDetector, YoloxPersonDetector,
+    FaceDetection, FaceDetector, NanoDetPersonDetector, PersonDetection, PersonDetector,
     YuNetFaceDetector, select_primary_face, select_primary_person,
 };
 
@@ -84,10 +84,21 @@ pub struct TrackerStatus {
 
 /// Callback invoked asynchronously when a tracking session ends (e.g. to speak "我过来啦！" on arrival).
 pub type OnTrackComplete = Arc<dyn Fn(TrackMode, TrackOutcome) + Send + Sync>;
+/// Callback invoked whenever feet actively start/stop walking so the microphone can suppress footstep thuds.
+pub type OnMotionGuard = Arc<dyn Fn(bool) + Send + Sync>;
 
 type DetectorFactory = Arc<dyn Fn(f32) -> Result<Box<dyn FaceDetector>, String> + Send + Sync>;
 type PersonDetectorFactory =
     Arc<dyn Fn(f32) -> Result<Box<dyn PersonDetector>, String> + Send + Sync>;
+
+#[derive(Clone, Copy, Default)]
+struct FollowInterFrameState {
+    vx: f64,
+    vyaw: f64,
+    holding_close: bool,
+    visual_locked: bool,
+    head_yaw: f64,
+}
 
 pub struct VisualTracker {
     gate: Arc<RobotActionGate>,
@@ -95,6 +106,7 @@ pub struct VisualTracker {
     tof: Arc<dyn TofProvider>,
     detector_factory: DetectorFactory,
     person_detector_factory: PersonDetectorFactory,
+    on_motion_guard: RwLock<Option<OnMotionGuard>>,
     status: Arc<RwLock<TrackerStatus>>,
     cancel_flag: Arc<AtomicBool>,
     active_flag: Arc<AtomicBool>,
@@ -111,7 +123,7 @@ impl VisualTracker {
             YuNetFaceDetector::load(threshold, 0.35).map(|d| Box::new(d) as Box<dyn FaceDetector>)
         });
         let person_factory: PersonDetectorFactory = Arc::new(|threshold| {
-            YoloxPersonDetector::load(threshold, 0.45)
+            NanoDetPersonDetector::load(threshold, 0.45)
                 .map(|d| Box::new(d) as Box<dyn PersonDetector>)
         });
         Self::with_detector_factories(gate, camera, tof, face_factory, person_factory)
@@ -124,7 +136,7 @@ impl VisualTracker {
         detector_factory: DetectorFactory,
     ) -> Arc<Self> {
         let person_factory: PersonDetectorFactory = Arc::new(|threshold| {
-            YoloxPersonDetector::load(threshold, 0.45)
+            NanoDetPersonDetector::load(threshold, 0.45)
                 .map(|d| Box::new(d) as Box<dyn PersonDetector>)
         });
         Self::with_detector_factories(gate, camera, tof, detector_factory, person_factory)
@@ -143,6 +155,7 @@ impl VisualTracker {
             tof,
             detector_factory,
             person_detector_factory,
+            on_motion_guard: RwLock::new(None),
             status: Arc::new(RwLock::new(TrackerStatus {
                 phase: "idle".into(),
                 ..Default::default()
@@ -151,6 +164,18 @@ impl VisualTracker {
             active_flag: Arc::new(AtomicBool::new(false)),
             task: Mutex::new(None),
         })
+    }
+
+    pub fn set_on_motion_guard(&self, cb: OnMotionGuard) {
+        if let Ok(mut w) = self.on_motion_guard.write() {
+            *w = Some(cb);
+        }
+    }
+
+    fn notify_motion_guard(&self, active: bool) {
+        if let Some(cb) = self.on_motion_guard.read().ok().and_then(|g| g.clone()) {
+            cb(active);
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -659,8 +684,8 @@ impl VisualTracker {
 
         let cfg = self.gate.config().clone();
         let max_dur = Duration::from_secs_f64(cfg.follow_me_max_s.max(10.0));
-        let hold_mm = cfg.follow_hold_tof_mm.clamp(360.0, 900.0);
-        let resume_mm = cfg.follow_resume_tof_mm.max(hold_mm + 120.0);
+        let hold_mm = cfg.follow_hold_tof_mm.clamp(350.0, 900.0);
+        let resume_mm = cfg.follow_resume_tof_mm.max(hold_mm + 90.0);
 
         let mut lease = match self
             .gate
@@ -697,23 +722,63 @@ impl VisualTracker {
 
         let started = Instant::now();
 
-        // 10 Hz velocity keepalive heartbeat so robotd's 500ms deadman NEVER trips between
-        // 320ms YOLOX frames (prevents mid-stride velocity zeroing / in-place shuffling!).
-        let hb_cmd = Arc::new(std::sync::Mutex::new((0.0_f64, 0.0_f64)));
+        // 14 Hz (70ms) ToF-fused inter-frame control & keepalive loop:
+        // - Keeps robotd's 500ms deadman continuously fed (zero gait stutter).
+        // - Executes <70ms instant ToF safety braking & inter-frame steering between visual keyframes.
+        // - Dynamically toggles microphone footstep noise guard ONLY while feet are actually moving!
+        let hb_state = Arc::new(std::sync::Mutex::new(FollowInterFrameState::default()));
         let hb_stop = Arc::new(AtomicBool::new(false));
+        let motion_cb = self.on_motion_guard.read().ok().and_then(|g| g.clone());
         let hb_task = {
             let rpc = Arc::clone(self.gate.rpc());
-            let cmd = Arc::clone(&hb_cmd);
+            let tof = Arc::clone(&self.tof);
+            let state = Arc::clone(&hb_state);
             let stop = Arc::clone(&hb_stop);
+            let motion_cb = motion_cb.clone();
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(100));
+                let mut tick = tokio::time::interval(Duration::from_millis(70));
                 tick.tick().await;
+                let mut last_moving = false;
                 while !stop.load(Ordering::Relaxed) {
                     tick.tick().await;
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let (vx, vyaw) = cmd.lock().map(|g| *g).unwrap_or((0.0, 0.0));
+                    let st = state.lock().map(|g| *g).unwrap_or_default();
+                    let mut vx = st.vx;
+                    let mut vyaw = st.vyaw;
+
+                    if let Some(snap) = tof.latest() {
+                        let front = snap.front_distance_mm();
+                        if front.is_some_and(|d| d <= 360.0) {
+                            vx = 0.0;
+                        } else if st.visual_locked {
+                            if front.is_some_and(|d| d <= hold_mm) {
+                                vx = 0.0;
+                            } else if st.holding_close && front.is_some_and(|d| d >= resume_mm) {
+                                vx = 0.24;
+                            }
+                            if vx > 0.05
+                                && let Some(fg) = snap.foreground_target()
+                                && fg.cell_count >= 4
+                                && fg.distance_mm <= 1600.0
+                            {
+                                let tof_ex = fg.cx as f64 - 0.5;
+                                let tof_vyaw =
+                                    ((st.head_yaw - 0.50 * tof_ex) * 1.05).clamp(-1.05, 1.05);
+                                vyaw = 0.72 * vyaw + 0.28 * tof_vyaw;
+                            }
+                        }
+                    }
+
+                    let moving = vx.abs() > 0.02 || vyaw.abs() > 0.15;
+                    if moving != last_moving {
+                        if let Some(cb) = &motion_cb {
+                            cb(moving);
+                        }
+                        last_moving = moving;
+                    }
+
                     let _ = rpc
                         .call(
                             "robot.move",
@@ -724,6 +789,9 @@ impl VisualTracker {
                             }),
                         )
                         .await;
+                }
+                if last_moving && let Some(cb) = &motion_cb {
+                    cb(false);
                 }
             })
         };
@@ -866,17 +934,19 @@ impl VisualTracker {
                 head_pitch = np.clamp(-0.36, 0.05);
                 head_roll = nr;
 
-                let emergency_close = dist_mm.is_some_and(|d| d <= 350.0);
-                let visually_huge = person_w.is_some_and(|w| w >= 0.65);
-                let visually_clear = person_w.map(|w| w < 0.56).unwrap_or(true);
-
-                // Hysteresis hold-and-resume state machine: never exits when close!
-                if emergency_close || dist_mm.is_some_and(|d| d <= hold_mm) || visually_huge {
+                let emergency_close = dist_mm.is_some_and(|d| d <= 360.0);
+                // Hysteresis hold-and-resume state machine: NEVER exits when close!
+                // When laser ToF has a valid reading, trust ToF exclusively so narrow 9:16 portrait
+                // shoulder width (>=0.56 even at 80cm!) NEVER deadlocks forward walking!
+                if let Some(d) = dist_mm {
+                    if emergency_close || d <= hold_mm {
+                        holding_close = true;
+                    } else if holding_close && d >= resume_mm {
+                        holding_close = false;
+                    }
+                } else if person_w.is_some_and(|w| w >= 0.84) {
                     holding_close = true;
-                } else if holding_close
-                    && dist_mm.map(|d| d >= resume_mm).unwrap_or(true)
-                    && visually_clear
-                {
+                } else if holding_close && person_w.map(|w| w < 0.72).unwrap_or(true) {
                     holding_close = false;
                 }
 
@@ -919,8 +989,14 @@ impl VisualTracker {
                         head_yaw *= 0.90;
                     }
                 }
-                if let Ok(mut g) = hb_cmd.lock() {
-                    *g = (cmd_vx, cmd_vyaw);
+                if let Ok(mut g) = hb_state.lock() {
+                    *g = FollowInterFrameState {
+                        vx: cmd_vx,
+                        vyaw: cmd_vyaw,
+                        holding_close,
+                        visual_locked: true,
+                        head_yaw,
+                    };
                 }
                 let _ = self.send_head(head_yaw, head_pitch, head_roll).await;
                 let _ = self.send_move(cmd_vx, cmd_vyaw).await;
@@ -934,8 +1010,8 @@ impl VisualTracker {
                     phase = "hold_lost";
                     cmd_vx = 0.0;
                     cmd_vyaw = 0.0;
-                    if let Ok(mut g) = hb_cmd.lock() {
-                        *g = (0.0, 0.0);
+                    if let Ok(mut g) = hb_state.lock() {
+                        *g = FollowInterFrameState::default();
                     }
                     let _ = self.send_move(0.0, 0.0).await;
                 } else {
@@ -966,8 +1042,14 @@ impl VisualTracker {
                         info!("FollowMe 结束：{stop_reason}");
                         break;
                     }
-                    if let Ok(mut g) = hb_cmd.lock() {
-                        *g = (cmd_vx, cmd_vyaw);
+                    if let Ok(mut g) = hb_state.lock() {
+                        *g = FollowInterFrameState {
+                            vx: cmd_vx,
+                            vyaw: cmd_vyaw,
+                            holding_close: false,
+                            visual_locked: false,
+                            head_yaw,
+                        };
                     }
                     let _ = self.send_head(head_yaw, head_pitch, head_roll).await;
                     let _ = self.send_move(cmd_vx, cmd_vyaw).await;
@@ -1018,16 +1100,18 @@ impl VisualTracker {
                 w.elapsed_s = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
             }
 
-            let min_period = Duration::from_millis(85);
+            // Pace loop to ~8-9 Hz max so NanoDet-Plus stays responsive AND keeps RK3566 cool.
+            let min_period = Duration::from_millis(110);
             if let Some(rem) = min_period.checked_sub(tick_start.elapsed()) {
                 tokio::time::sleep(rem).await;
             }
         }
 
-        // Unconditional hardware cleanup: stop heartbeat & walking, recenter head, sleep camera, release lease!
+        // Unconditional hardware cleanup: stop heartbeat & walking, clear motion guard, recenter head, sleep camera, release lease!
         hb_stop.store(true, Ordering::SeqCst);
         hb_task.abort();
         let _ = hb_task.await;
+        self.notify_motion_guard(false);
         let _ = self.send_move(0.0, 0.0).await;
         let _ = self
             .gate
@@ -1362,13 +1446,14 @@ mod tests {
                         score: 0.88,
                     }])
                 }
-                // Phase 2: user turns around & walks away (1150mm) -> FollowMe resumes brisk walk!
+                // Phase 2: user turns around & walks away (760mm) even with wide portrait silhouette (w=0.66)
+                // -> FollowMe must trust laser ToF and immediately resume brisk walking!
                 4..=7 => {
-                    *self.tof.dist_mm.lock().unwrap() = 1150;
+                    *self.tof.dist_mm.lock().unwrap() = 760;
                     Ok(vec![PersonDetection {
                         cx: 0.52,
                         cy: 0.48,
-                        w: 0.28,
+                        w: 0.66,
                         h: 0.62,
                         score: 0.85,
                     }])

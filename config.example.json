@@ -103,6 +103,12 @@
     "chat_react_silent": false,
     "chat_react_cooldown_s": 6.0,
     "chat_react_min_chars": 3,
+    "chat_reply_enabled": true,
+    "chat_wake_required": true,
+    "chat_window_s": 25.0,
+    "wake_ack_text": "在呢！",
+    "context_turns": 6,
+    "context_ttl_s": 90.0,
     "tof_socket_path": "/run/tofd/tof.sock",
     "track_face_threshold": 0.55,
     "eye_track_max_s": 90.0,
@@ -112,9 +118,9 @@
     "come_slow_tof_mm": 650.0,
     "come_stop_face_h": 0.38,
     "follow_me_max_s": 180.0,
-    "follow_hold_tof_mm": 500.0,
-    "follow_resume_tof_mm": 660.0,
-    "follow_person_threshold": 0.32
+    "follow_hold_tof_mm": 420.0,
+    "follow_resume_tof_mm": 520.0,
+    "follow_person_threshold": 0.35
   },
   "server": {
     "enabled": true,

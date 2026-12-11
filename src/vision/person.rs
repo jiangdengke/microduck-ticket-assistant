@@ -1,7 +1,8 @@
-//! Lightweight on-device person / back-view body detector using Megvii YOLOX-Nano
-//! (`yolox_nano.onnx`, ~3.5 MB, Apache-2.0) via dynamic `ort` (`libonnxruntime.so`).
-//! Detects full bodies, backs, sides, and lower-body silhouettes (COCO class 0 = `person`)
-//! so `FollowMe` can keep tracking even when the user turns around and walks away.
+//! Lightweight on-device person / back-view body detector using RangiLyu NanoDet-Plus-m 320×320
+//! (`nanodet_plus_m_320.onnx`, ~4.6 MB, Apache-2.0, ShuffleNetV2 + LeakyReLU) via dynamic `ort`
+//! (`libonnxruntime.so`). Designed to run ~2.5–3× faster and much cooler than 416×416 YOLOX on
+//! Radxa ZERO 3W (RK3566) while detecting full bodies, backs, sides, and lower-body silhouettes
+//! (COCO class 0 = `person`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -13,10 +14,14 @@ use serde::Serialize;
 use crate::hardware::microphone::probe_onnx_runtime;
 use crate::hardware::{LetterboxMeta, RawUyvyFrame, letterbox_bgr_from_uyvy};
 
-const EMBEDDED_YOLOX_NANO_MODEL: &[u8] = include_bytes!("../../assets/yolox_nano.onnx");
-pub const YOLOX_INPUT_SIZE: usize = 416;
-const YOLOX_STRIDES: [usize; 3] = [8, 16, 32];
-const YOLOX_NUM_FIELDS: usize = 85; // 4 bbox + 1 obj + 80 COCO classes (class 0 = person)
+const EMBEDDED_NANODET_MODEL: &[u8] = include_bytes!("../../assets/nanodet_plus_m_320.onnx");
+pub const NANODET_INPUT_SIZE: usize = 320;
+const NANODET_STRIDES: [usize; 4] = [8, 16, 32, 64];
+const NANODET_NUM_CLASSES: usize = 80;
+const NANODET_REG_MAX: usize = 7; // 8 DFL bins per side -> 32 bbox logits
+const NANODET_NUM_FIELDS: usize = NANODET_NUM_CLASSES + 4 * (NANODET_REG_MAX + 1); // 112
+const NANODET_BGR_MEAN: [f32; 3] = [103.53, 116.28, 123.675];
+const NANODET_BGR_INV_STD: [f32; 3] = [1.0 / 57.375, 1.0 / 57.12, 1.0 / 58.395];
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct PersonDetection {
@@ -28,7 +33,7 @@ pub struct PersonDetection {
     pub w: f32,
     /// Normalized bounding box height (`0.0..=1.0`).
     pub h: f32,
-    /// Combined YOLOX person confidence (`obj * cls_person`) in `0.0..=1.0`.
+    /// NanoDet-Plus person class probability (`sigmoid(cls_0)`) in `0.0..=1.0`.
     pub score: f32,
 }
 
@@ -65,13 +70,13 @@ pub trait PersonDetector: Send {
     fn detect_uyvy(&mut self, frame: &RawUyvyFrame) -> Result<Vec<PersonDetection>, String>;
 }
 
-pub struct YoloxPersonDetector {
+pub struct NanoDetPersonDetector {
     session: Session,
     score_threshold: f32,
     nms_threshold: f32,
 }
 
-impl YoloxPersonDetector {
+impl NanoDetPersonDetector {
     pub fn load(score_threshold: f32, nms_threshold: f32) -> Result<Self, String> {
         probe_onnx_runtime()?;
         let built = catch_unwind(AssertUnwindSafe(|| -> Result<Self, String> {
@@ -79,25 +84,25 @@ impl YoloxPersonDetector {
                 .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3))
                 .and_then(|b| b.with_intra_threads(2))
                 .and_then(|b| b.with_inter_threads(1))
-                .and_then(|b| b.commit_from_memory(EMBEDDED_YOLOX_NANO_MODEL))
-                .map_err(|e| format!("加载 YOLOX-Nano 人体检测 ONNX 失败: {e}"))?;
+                .and_then(|b| b.commit_from_memory(EMBEDDED_NANODET_MODEL))
+                .map_err(|e| format!("加载 NanoDet-Plus 人体检测 ONNX 失败: {e}"))?;
 
             let mut det = Self {
                 session,
                 score_threshold: score_threshold.clamp(0.15, 0.90),
                 nms_threshold: nms_threshold.clamp(0.15, 0.85),
             };
-            let dummy = vec![114.0_f32; 3 * YOLOX_INPUT_SIZE * YOLOX_INPUT_SIZE];
+            let dummy = vec![0.0_f32; 3 * NANODET_INPUT_SIZE * NANODET_INPUT_SIZE];
             let meta = LetterboxMeta {
-                input_size: YOLOX_INPUT_SIZE,
+                input_size: NANODET_INPUT_SIZE,
                 pad_x: 0.0,
                 pad_y: 0.0,
-                fitted_w: YOLOX_INPUT_SIZE as f32,
-                fitted_h: YOLOX_INPUT_SIZE as f32,
-                upright_w: YOLOX_INPUT_SIZE,
-                upright_h: YOLOX_INPUT_SIZE,
+                fitted_w: NANODET_INPUT_SIZE as f32,
+                fitted_h: NANODET_INPUT_SIZE as f32,
+                upright_w: NANODET_INPUT_SIZE,
+                upright_h: NANODET_INPUT_SIZE,
             };
-            let _ = det.run_chw_bgr(dummy, meta)?;
+            let _ = det.run_normalized_chw(dummy, meta)?;
             Ok(det)
         }));
 
@@ -109,41 +114,71 @@ impl YoloxPersonDetector {
                     .map(|s| (*s).to_owned())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "ort panicked".into());
-                Err(format!("YOLOX-Nano ONNX 初始化异常: {msg}"))
+                Err(format!("NanoDet-Plus ONNX 初始化异常: {msg}"))
             }
         }
     }
 
-    pub fn run_chw_bgr(
+    pub fn run_normalized_chw(
         &mut self,
-        chw_bgr: Vec<f32>,
+        chw_norm: Vec<f32>,
         meta: LetterboxMeta,
     ) -> Result<Vec<PersonDetection>, String> {
         let size = meta.input_size;
-        let input_tensor = Tensor::from_array(([1usize, 3, size, size], chw_bgr))
-            .map_err(|e| format!("构造 YOLOX input 张量失败: {e}"))?;
+        let input_tensor = Tensor::from_array(([1usize, 3, size, size], chw_norm))
+            .map_err(|e| format!("构造 NanoDet input 张量失败: {e}"))?;
         let outputs = self
             .session
-            .run(ort::inputs!["images" => &input_tensor])
-            .map_err(|e| format!("YOLOX 推理失败: {e}"))?;
+            .run(ort::inputs!["data" => &input_tensor])
+            .map_err(|e| format!("NanoDet 推理失败: {e}"))?;
         let (_, data) = outputs["output"]
             .try_extract_tensor::<f32>()
-            .map_err(|e| format!("提取 YOLOX output 失败: {e}"))?;
+            .map_err(|e| format!("提取 NanoDet output 失败: {e}"))?;
 
-        let candidates = decode_yolox_person(data, size, meta, self.score_threshold);
+        let candidates = decode_nanodet_person(data, size, meta, self.score_threshold);
         Ok(nms_persons(candidates, self.nms_threshold))
     }
 }
 
-impl PersonDetector for YoloxPersonDetector {
+impl PersonDetector for NanoDetPersonDetector {
     fn detect_uyvy(&mut self, frame: &RawUyvyFrame) -> Result<Vec<PersonDetection>, String> {
-        let (chw, meta) = letterbox_bgr_from_uyvy(frame, YOLOX_INPUT_SIZE);
-        self.run_chw_bgr(chw, meta)
+        let (mut chw, meta) = letterbox_bgr_from_uyvy(frame, NANODET_INPUT_SIZE);
+        let plane = NANODET_INPUT_SIZE * NANODET_INPUT_SIZE;
+        for ch in 0..3 {
+            let mean = NANODET_BGR_MEAN[ch];
+            let inv_std = NANODET_BGR_INV_STD[ch];
+            for px in &mut chw[ch * plane..(ch + 1) * plane] {
+                *px = (*px - mean) * inv_std;
+            }
+        }
+        self.run_normalized_chw(chw, meta)
     }
 }
 
-/// Decode Megvii YOLOX anchor-free output `[1, 3549, 85]` filtering strictly for COCO class 0 (`person`).
-pub fn decode_yolox_person(
+fn dfl_expectation(logits: &[f32]) -> f32 {
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    let mut exp_sum = 0.0_f32;
+    let mut weighted = 0.0_f32;
+    for (k, &v) in logits.iter().enumerate() {
+        let w = (v - max_v).exp();
+        exp_sum += w;
+        weighted += (k as f32) * w;
+    }
+    if exp_sum <= 1e-9 {
+        0.0
+    } else {
+        weighted / exp_sum
+    }
+}
+
+/// Decode RangiLyu NanoDet-Plus-m 320×320 output `[1, 2125, 112]` filtering strictly for
+/// COCO class 0 (`person`). Layout per anchor: `80` sigmoided class scores + `4 × 8` DFL logits.
+pub fn decode_nanodet_person(
     output: &[f32],
     input_size: usize,
     meta: LetterboxMeta,
@@ -153,42 +188,51 @@ pub fn decode_yolox_person(
     let fh = meta.fitted_h.max(1.0);
     let mut out = Vec::new();
     let mut anchor_idx = 0usize;
+    let bins = NANODET_REG_MAX + 1;
 
-    for &stride in &YOLOX_STRIDES {
-        let rows = input_size / stride;
-        let cols = input_size / stride;
+    for &stride in &NANODET_STRIDES {
+        let rows = input_size.div_ceil(stride);
+        let cols = input_size.div_ceil(stride);
         let s = stride as f32;
         for r in 0..rows {
+            let ct_y = r as f32 * s;
             for c in 0..cols {
-                let base = anchor_idx * YOLOX_NUM_FIELDS;
+                let base = anchor_idx * NANODET_NUM_FIELDS;
                 anchor_idx += 1;
-                if base + 6 > output.len() {
+                if base + NANODET_NUM_FIELDS > output.len() {
                     return out;
                 }
-                let obj = output[base + 4];
-                if obj < score_threshold {
-                    continue;
-                }
-                let person_cls = output[base + 5];
-                let score = (obj * person_cls).clamp(0.0, 1.0);
+                let score = output[base].clamp(0.0, 1.0);
                 if score < score_threshold {
                     continue;
                 }
-                let cx_in = (output[base] + c as f32) * s;
-                let cy_in = (output[base + 1] + r as f32) * s;
-                let w_in = output[base + 2].clamp(-6.0, 6.0).exp() * s;
-                let h_in = output[base + 3].clamp(-6.0, 6.0).exp() * s;
+                let reg = &output[base + NANODET_NUM_CLASSES..base + NANODET_NUM_FIELDS];
+                let dl = dfl_expectation(&reg[0..bins]) * s;
+                let dt = dfl_expectation(&reg[bins..2 * bins]) * s;
+                let dr = dfl_expectation(&reg[2 * bins..3 * bins]) * s;
+                let db = dfl_expectation(&reg[3 * bins..4 * bins]) * s;
 
-                let norm_cx = ((cx_in - meta.pad_x) / fw).clamp(0.0, 1.0);
-                let norm_cy = ((cy_in - meta.pad_y) / fh).clamp(0.0, 1.0);
-                let norm_w = (w_in / fw).clamp(0.0, 1.0);
-                let norm_h = (h_in / fh).clamp(0.0, 1.0);
+                let ct_x = c as f32 * s;
+                let x1 = (ct_x - dl).clamp(0.0, input_size as f32);
+                let y1 = (ct_y - dt).clamp(0.0, input_size as f32);
+                let x2 = (ct_x + dr).clamp(0.0, input_size as f32);
+                let y2 = (ct_y + db).clamp(0.0, input_size as f32);
+                if x2 <= x1 || y2 <= y1 {
+                    continue;
+                }
+
+                let nx1 = ((x1 - meta.pad_x) / fw).clamp(0.0, 1.0);
+                let ny1 = ((y1 - meta.pad_y) / fh).clamp(0.0, 1.0);
+                let nx2 = ((x2 - meta.pad_x) / fw).clamp(0.0, 1.0);
+                let ny2 = ((y2 - meta.pad_y) / fh).clamp(0.0, 1.0);
+                let norm_w = (nx2 - nx1).clamp(0.0, 1.0);
+                let norm_h = (ny2 - ny1).clamp(0.0, 1.0);
                 if norm_w < 0.035 || norm_h < 0.07 {
                     continue;
                 }
                 out.push(PersonDetection {
-                    cx: norm_cx,
-                    cy: norm_cy,
+                    cx: (nx1 + nx2) * 0.5,
+                    cy: (ny1 + ny2) * 0.5,
                     w: norm_w,
                     h: norm_h,
                     score,
@@ -238,55 +282,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_yolox_person_decode_nms_and_sticky_selection() {
+    fn test_nanodet_person_decode_nms_and_sticky_selection() {
         let meta = LetterboxMeta {
-            input_size: 416,
-            pad_x: 0.0,
-            pad_y: 52.0,
-            fitted_w: 416.0,
-            fitted_h: 312.0,
-            upright_w: 640,
-            upright_h: 480,
+            input_size: 320,
+            pad_x: 70.0,
+            pad_y: 0.0,
+            fitted_w: 180.0,
+            fitted_h: 320.0,
+            upright_w: 720,
+            upright_h: 1280,
         };
-        // 52*52 + 26*26 + 13*13 = 3549 anchors * 85 fields
-        let mut out = vec![0.0_f32; 3549 * 85];
-        // Put a strong person on stride 32 grid (starts at 2704 + 676 = 3380), cell (r=6, c=6)
-        let idx1 = 3380 + 6 * 13 + 6;
-        let b1 = idx1 * 85;
-        out[b1] = 0.5;
-        out[b1 + 1] = 0.5;
-        out[b1 + 2] = (140.0_f32 / 32.0).ln();
-        out[b1 + 3] = (240.0_f32 / 32.0).ln();
-        out[b1 + 4] = 0.90;
-        out[b1 + 5] = 0.85; // class 0 = person
+        // 40*40 + 20*20 + 10*10 + 5*5 = 2125 anchors * 112 fields
+        let mut out = vec![0.0_f32; 2125 * 112];
+        // Stride 32 starts at 1600 + 400 = 2000; cell (r=5, c=5) -> ct=(160, 160) -> norm (0.5, 0.5)
+        let idx1 = 2000 + 5 * 10 + 5;
+        let b1 = idx1 * 112;
+        out[b1] = 0.84; // class 0 = person
+        // Set sharp DFL peak at bin 2 for left/right (64px) and bin 3 for top/bottom (96px)
+        out[b1 + 80 + 2] = 10.0; // left
+        out[b1 + 88 + 3] = 10.0; // top
+        out[b1 + 96 + 2] = 10.0; // right
+        out[b1 + 104 + 3] = 10.0; // bottom
 
-        // Overlapping weaker duplicate at cell (r=6, c=5) -> suppressed by NMS
-        let idx2 = 3380 + 6 * 13 + 5;
-        let b2 = idx2 * 85;
-        out[b2] = 1.4;
-        out[b2 + 1] = 0.5;
-        out[b2 + 2] = (140.0_f32 / 32.0).ln();
-        out[b2 + 3] = (240.0_f32 / 32.0).ln();
-        out[b2 + 4] = 0.70;
-        out[b2 + 5] = 0.75;
+        // Heavily overlapping weaker duplicate right next to it -> suppressed by NMS
+        let idx2 = 2000 + 5 * 10 + 4;
+        let b2 = idx2 * 112;
+        out[b2] = 0.62;
+        out[b2 + 80 + 1] = 10.0;
+        out[b2 + 88 + 3] = 10.0;
+        out[b2 + 96 + 3] = 10.0;
+        out[b2 + 104 + 3] = 10.0;
 
-        // Non-person object (class 16 = dog, class 0 = 0.05) -> ignored
-        let idx3 = 3380 + 6 * 13 + 1;
-        let b3 = idx3 * 85;
-        out[b3 + 2] = 1.5;
-        out[b3 + 3] = 1.5;
-        out[b3 + 4] = 0.95;
-        out[b3 + 5] = 0.05;
-        out[b3 + 5 + 16] = 0.95;
+        // Non-person class (class 16 = dog, class 0 = 0.05) -> ignored
+        let idx3 = 2000 + 2 * 10 + 2;
+        let b3 = idx3 * 112;
+        out[b3] = 0.05;
+        out[b3 + 16] = 0.95;
 
-        let raw = decode_yolox_person(&out, 416, meta, 0.40);
+        let raw = decode_nanodet_person(&out, 320, meta, 0.35);
         assert_eq!(raw.len(), 2);
         let kept = nms_persons(raw, 0.45);
         assert_eq!(kept.len(), 1);
-        assert!((kept[0].cx - 0.5).abs() < 0.04);
-        assert!(kept[0].h > 0.65);
+        assert!((kept[0].cx - 0.5).abs() < 0.05, "cx={}", kept[0].cx);
+        assert!(kept[0].h > 0.55, "h={}", kept[0].h);
 
-        // Sticky selection keeps tracking user on right even when a slightly larger bystander enters on left.
         let bystander = PersonDetection {
             cx: 0.18,
             cy: 0.55,
@@ -306,10 +345,10 @@ mod tests {
     }
 
     #[test]
-    fn test_yolox_embedded_model_loads_when_ort_present() {
-        assert!(EMBEDDED_YOLOX_NANO_MODEL.len() > 3_000_000);
+    fn test_nanodet_embedded_model_loads_when_ort_present() {
+        assert!(EMBEDDED_NANODET_MODEL.len() > 4_000_000);
         if probe_onnx_runtime().is_ok() {
-            let mut det = YoloxPersonDetector::load(0.40, 0.45).expect("load YOLOX-Nano");
+            let mut det = NanoDetPersonDetector::load(0.35, 0.45).expect("load NanoDet-Plus");
             let frame = RawUyvyFrame {
                 width: 64,
                 height: 48,

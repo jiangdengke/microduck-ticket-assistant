@@ -677,7 +677,8 @@ impl RobotRpc for MockRobotRpc {
                 ],
                 "expressions": [
                     {"name": "yes", "label": "点头", "meaning": "肯定", "skill": "emotion_yes", "silent_skill": "emotion_silent_yes", "silent": false, "seconds": 1.2, "stays_seated": false},
-                    {"name": "no", "label": "摇头", "meaning": "否认", "skill": "emotion_no", "silent_skill": "emotion_silent_no", "silent": false, "seconds": 1.5, "stays_seated": false}
+                    {"name": "no", "label": "摇头", "meaning": "否认", "skill": "emotion_no", "silent_skill": "emotion_silent_no", "silent": false, "seconds": 1.5, "stays_seated": false},
+                    {"name": "curious", "label": "好奇", "meaning": "好奇歪头", "skill": "emotion_curious", "silent_skill": "emotion_silent_curious", "silent": false, "seconds": 1.4, "stays_seated": false}
                 ],
                 "head_limits": {
                     "kind": "model_reference",
@@ -895,7 +896,7 @@ async fn test_voice_llm_robot_actions_echo_suppression_safety_and_http() {
     assert_eq!(status["enabled"], true);
     assert_eq!(status["readiness"]["connected"], true);
     assert_eq!(status["readiness"]["motion_ready"], false);
-    assert_eq!(status["catalog"]["expressions"].as_array().unwrap().len(), 2);
+    assert_eq!(status["catalog"]["expressions"].as_array().unwrap().len(), 3);
 
     let route_dry: Value = client
         .post(format!("{base}/robot/voice-route"))
@@ -1198,6 +1199,7 @@ async fn test_chat_react_quiet_when_unhomed_throttled_and_min_chars() {
     cfg.robot.chat_react_enabled = true;
     cfg.robot.chat_react_cooldown_s = 60.0;
     cfg.robot.chat_react_min_chars = 3;
+    cfg.robot.chat_wake_required = false;
 
     let mic = Arc::new(FakeMic::new());
     let cam = Arc::new(FakeCamera::new());
@@ -1461,6 +1463,162 @@ async fn test_fast_path_wake_filter_and_pending_voice_queue() {
         1,
         "multi-step combo must still go through LLM ActionRouter"
     );
+
+    pipeline.stop().await;
+}
+
+struct HistoryCapturingReplyRouter {
+    seen_history_lens: Mutex<Vec<usize>>,
+}
+
+#[async_trait]
+impl ActionRouter for HistoryCapturingReplyRouter {
+    fn model_name(&self) -> &str {
+        "fake-reply-router"
+    }
+
+    async fn route(
+        &self,
+        _transcript: &str,
+        _catalog: &RobotCatalog,
+        _head_rad: f64,
+    ) -> Result<RouteDecision, microduck_ticket_assistant::robot::router::RouterError> {
+        Ok(RouteDecision::StaySilent { latency_ms: 1 })
+    }
+
+    async fn route_with_history(
+        &self,
+        transcript: &str,
+        _catalog: &RobotCatalog,
+        _head_rad: f64,
+        history: &[microduck_ticket_assistant::robot::ConversationTurn],
+    ) -> Result<RouteDecision, microduck_ticket_assistant::robot::router::RouterError> {
+        self.seen_history_lens.lock().unwrap().push(history.len());
+        Ok(RouteDecision::RobotAction {
+            tool: "reply_and_react".into(),
+            arguments: json!({
+                "speech": format!("听到你说{}啦！", transcript.chars().take(6).collect::<String>()),
+                "emotion": "curious"
+            }),
+            latency_ms: 5,
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_reply_and_react_wake_ack_meta_filter_and_multi_turn_history() {
+    let mut cfg = AppConfig {
+        announce_before_scan: false,
+        voice_ack_cue_enabled: false,
+        trigger_cooldown_s: 0.0,
+        ..Default::default()
+    };
+    cfg.tts.provider = "mock".into();
+    cfg.asr.keyword_required = true;
+    cfg.robot.enabled = true;
+    cfg.robot.padd_lease_enabled = false;
+    cfg.robot.chat_reply_enabled = true;
+    cfg.robot.chat_wake_required = true;
+    cfg.robot.chat_window_s = 25.0;
+    cfg.robot.wake_ack_text = "在呢！".into();
+
+    let mic = Arc::new(FakeMic::new());
+    let cam = Arc::new(FakeCamera::new());
+    let spk = Arc::new(FakeSpeaker::new());
+    let rec = Arc::new(CustomRecognizer {
+        gate: "414".into(),
+        flight: "CA1502".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let asr = Arc::new(FakeASR {
+        texts: Mutex::new(VecDeque::from([
+            "你先去上厕所，等会儿我再给你说。".into(),
+            "南北高架和匝道都堵死了。".into(),
+            "（无清晰人类说话内容）".into(),
+            "小鸭".into(),
+            "你压根儿不懂我".into(),
+            "那你再猜猜".into(),
+            "没事了".into(),
+            "知道了".into(),
+        ])),
+    });
+    let tts = build_tts_engine(cfg.tts.clone()).unwrap();
+    let rpc = Arc::new(MockRobotRpc::new(true));
+    let gate = Arc::new(RobotActionGate::with_rpc(cfg.robot.clone(), rpc.clone()));
+    let router = Arc::new(HistoryCapturingReplyRouter {
+        seen_history_lens: Mutex::new(Vec::new()),
+    });
+
+    let pipeline = TicketAssistantPipeline::with_robot_components(
+        cfg,
+        mic,
+        cam,
+        spk.clone(),
+        rec,
+        Some(asr),
+        tts,
+        Some(gate),
+        Some(router.clone()),
+    );
+    pipeline.start(true).await.unwrap();
+
+    let seg = SpeechSegment {
+        pcm16: vec![0, 0],
+        wav_bytes: b"RIFFwav".to_vec(),
+        sample_rate: 16000,
+        channels: 1,
+        duration_s: 0.8,
+        peak_dbfs: -20.0,
+        rms_dbfs: -25.0,
+        captured_at: 1.0,
+    };
+
+    // 1) Office bystander chatter while in standby -> 0ms silent drop (no LLM, no speech)
+    pipeline.handle_voice_segment(seg.clone()).await;
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(router.seen_history_lens.lock().unwrap().len(), 0);
+    assert_eq!(spk.played.lock().unwrap().len(), 0);
+    assert_eq!(pipeline.robot_status().await["chat_window_active"], false);
+
+    // 2) Parenthetical ASR meta-comment -> 0ms silent drop (no LLM, no speech)
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(router.seen_history_lens.lock().unwrap().len(), 0);
+    assert_eq!(spk.played.lock().unwrap().len(), 0);
+
+    // 3) Pure wake word "小鸭" -> plays cached "在呢！" at 0ms AND opens 25s conversation window
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(router.seen_history_lens.lock().unwrap().len(), 0);
+    assert_eq!(spk.played.lock().unwrap().len(), 1);
+    assert_eq!(pipeline.robot_status().await["chat_window_active"], true);
+
+    // 4) Natural chat inside 25s window WITHOUT repeating "小鸭" -> calls router with 1 history turn,
+    //    speaks reply_and_react AND executes silent micro-expression!
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(*router.seen_history_lens.lock().unwrap(), vec![1]);
+    assert_eq!(spk.played.lock().unwrap().len(), 2);
+    assert!(
+        rpc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "robot.do" && p["skill"] == "emotion_silent_curious"),
+        "reply_and_react must pair spoken TTS with silent micro-expression"
+    );
+
+    // 5) Next chat turn inside 25s window receives 2 turns of multi-turn context!
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(*router.seen_history_lens.lock().unwrap(), vec![1, 2]);
+    assert_eq!(spk.played.lock().unwrap().len(), 3);
+
+    // 6) Dismiss phrase "没事了" -> 0ms closes conversation window silently (no talk-back)
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(pipeline.robot_status().await["chat_window_active"], false);
+    assert_eq!(spk.played.lock().unwrap().len(), 3);
+
+    // 7) Subsequent office chatter "知道了" -> 0ms dropped again (back in quiet standby!)
+    pipeline.handle_voice_segment(seg).await;
+    assert_eq!(*router.seen_history_lens.lock().unwrap(), vec![1, 2]);
+    assert_eq!(spk.played.lock().unwrap().len(), 3);
 
     pipeline.stop().await;
 }

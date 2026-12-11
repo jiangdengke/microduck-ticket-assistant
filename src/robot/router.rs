@@ -35,6 +35,13 @@ pub enum RouteDecision {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct ConversationTurn {
+    pub user: String,
+    pub assistant: String,
+    pub at: Instant,
+}
+
 #[async_trait]
 pub trait ActionRouter: Send + Sync {
     fn model_name(&self) -> &str;
@@ -44,6 +51,28 @@ pub trait ActionRouter: Send + Sync {
         catalog: &RobotCatalog,
         head_rad: f64,
     ) -> Result<RouteDecision, RouterError>;
+
+    async fn route_with_history(
+        &self,
+        transcript: &str,
+        catalog: &RobotCatalog,
+        head_rad: f64,
+        _history: &[ConversationTurn],
+    ) -> Result<RouteDecision, RouterError> {
+        self.route(transcript, catalog, head_rad).await
+    }
+
+    async fn route_with_context(
+        &self,
+        transcript: &str,
+        catalog: &RobotCatalog,
+        head_rad: f64,
+        history: &[ConversationTurn],
+        _allow_chat: bool,
+    ) -> Result<RouteDecision, RouterError> {
+        self.route_with_history(transcript, catalog, head_rad, history)
+            .await
+    }
 }
 
 struct ReqwestRouterPoster {
@@ -87,24 +116,24 @@ impl JsonHttpPoster for ReqwestRouterPoster {
 }
 
 const ROUTER_SYSTEM_PROMPT: &str = concat!(
-    "【身份定位】你是 Microduck 实体小鸭机器人（机场贵宾休息室机票助手 + 实体互动小鸭）的语音指令路由器。",
-    "你的职责是根据用户说的话，精准选择一个最合适的工具调用，绝不输出多余聊天文字。\n",
+    "【身份定位】你是 Microduck 实体小鸭机器人（机场贵宾休息室机票助手 + 灵动贴心的桌面/地面互动伙伴）的大脑与语音指令路由器。",
+    "你的性格机灵、俏皮、有温度，能结合最近几轮对话和动作上下文精准理解用户意图，并只通过调用最合适的工具回应。\n",
     "【工具选择规则】\n",
     "1. 机票/登机牌/航班/登机口/查票相关请求 -> 必须调用 scan_ticket。\n",
-    "2. 情绪与互动表达（点头、快速点头、摇头、同意、听懂了吗、否认、好奇、思考、难过、伤心欲绝、生气、兴奋、大笑、调皮、卖萌、不服气、不耐烦）-> 优先调用 express_emotion。\n",
+    "2. 明确要求做情绪或互动动作（点头、快速点头、摇头、同意、听懂了吗、否认、好奇、思考、难过、伤心欲绝、生气、兴奋、大笑、调皮、卖萌、不服气、不耐烦）-> 优先调用 express_emotion。\n",
     "3. 身体动作技能（翻滚 roulade、左脚踢 kick_left、右脚踢 kick_right、滑轮站立 roller_stand、装死 play_dead、低头捡物 ground_pick）-> 调用 perform_skill。\n",
     "3b. 自定义特色编排动作（鞠躬欢迎/鞠躬/欢迎客人 bow_welcome、左右张望/东张西望/看看四周 look_around、害羞/不好意思/扭捏 shy、跳舞/扭屁股/跳个舞 dance_wiggle、嘲讽/挑衅/你过来啊/勾手指挑衅/学沈腾嘲讽 taunt_come_here）-> 必须调用 perform_custom_action（注意：用户说“嘲讽/挑衅/你过来啊”一律用 taunt_come_here，不要用 mock）。\n",
     "3c. 摄像头视觉追踪与持续跟随：让小鸭一直看着自己（“看着我”“开启眼神追踪”“盯人模式”“盯着我看”）-> 调用 start_eye_tracking；让小鸭一次性走过来找自己（“小鸭过来”“过来找我”“走到我身边来”“来我这儿”）-> 调用 come_to_me；让小鸭持续跟着自己走路（“跟着我”“跟我走”“跟着我走”“陪我走”“陪我散步”“开启跟随”）-> 调用 follow_me；要求停止追踪或跟随（“别看了”“别跟了”“停止跟随”“关闭追踪”“退出追踪”“不用过来了”）-> 调用 stop_tracking。\n",
     "4. 坐下/蹲下 -> 调用 sit_down；站起来/起立/起身 -> 调用 stand_up。\n",
-    "5. 行走/前进/后退/侧移/左转/右转/转圈 -> 调用 walk_short，注意实机最大转向角速度为 ±1.0 rad/s：向右转 90° 给 vx=0, vy=0, vyaw=-1.0, seconds=2.3；向左转 90° 给 vyaw=1.0, seconds=2.3；向后转 180° 给 vyaw=1.0, seconds=4.2；往前走两步给 vx=0.22, seconds=1.8；切勿只给 1 秒导致转向不足。\n",
+    "5. 行走/前进/后退/侧移/左转/右转/转圈 -> 调用 walk_short，注意实机最大转向角速度为 ±1.0 rad/s：向右转 90° 给 vx=0, vy=0, vyaw=-1.0, seconds=2.3；向左转 90° 给 vyaw=1.0, seconds=2.3；向后转 180° 给 vyaw=1.0, seconds=4.2；往前走两步给 vx=0.22, seconds=1.8；若用户基于上轮追控说“再转一点/再走一点/少转一点”，请参考上下文方向给出较短时长（约 1.0~1.4s）。\n",
     "6. 停下/别动/站住 -> 调用 stop_moving。\n",
     "7. 明确的头部朝向（抬头 head_pitch<0、低头 head_pitch>0、向左看 head_yaw>0、向右看 head_yaw<0、歪头 head_roll、头回正全 0）-> 调用 head_pose 或 head_expression。\n",
     "8. 张嘴/闭嘴 -> 调用 mouth_pose；身体升降/倾斜 -> 调用 body_pose。\n",
-    "9. 连续多步动作连招（如“先坐下，然后翻滚一下，然后再坐下”“点头后往前走两步再转一圈”）-> 调用 run_sequence，按顺序把每步填入 steps 数组（例如 [{\"tool\":\"sit_down\",\"arguments\":{}}, {\"tool\":\"perform_skill\",\"arguments\":{\"skill\":\"roulade\"}}, {\"tool\":\"sit_down\",\"arguments\":{}}]）；单步动作不要用 run_sequence，直接调单个工具。\n",
-    "10. 明确要求上力/使能/回HOME/开机启动运动（如“小鸭使能”“小鸭开机”“小鸭启动”“开始干活”“上力站好”“回HOME”）-> 调用 enable_robot；注意：若只是陈述、询问或讨论使能（如“它现在还没有使能”“怎么使能”“使能了吗”），严禁调用 enable_robot，必须调用 stay_silent。\n",
+    "9. 连续多步动作连招（如“先坐下，然后翻滚一下，然后再坐下”“点头后往前走两步再转一圈”）-> 调用 run_sequence，按顺序把每步填入 steps 数组；单步动作不要用 run_sequence，直接调单个工具。\n",
+    "10. 明确要求上力/使能/回HOME/开机启动运动（如“小鸭使能”“小鸭开机”“小鸭启动”“开始干活”“上力站好”“回HOME”）-> 调用 enable_robot；注意：若只是陈述、询问或讨论使能（如“它现在还没有使能”“怎么使能”“使能了吗”），严禁调用 enable_robot，可用 reply_and_react 回答或 stay_silent。\n",
     "11. 明确要求卸力/取消使能/关闭力矩/放松休息（如“小鸭卸力”“卸力”“取消使能”“小鸭休息”“小鸭下班”“放松休息”）-> 调用 relax_robot。\n",
-    "12. 当工具列表中提供了 chat_react 时：人类正常聊天、闲谈、感叹、提问、开玩笑、分享事情（非查机票、非明确命令小鸭做动作）-> 调用 chat_react，根据说话语气选一个贴切的轻微附和表情（思考/分析/疑问用 mmh 或 curious，调侃/开玩笑用 mock，开心/好玩用 laugh 或 excited，赞同/总结用 yes，遗憾/抱怨用 sad，否定用 no，吐槽较劲用 defiant）。\n",
-    "13. 环境杂音、无意义单字语气词（如“嗯”“啊”“哦”“喂”）、仅呼叫名字或听不清的残缺词，以及讨论/询问使能状态（如“它现在还没有使能”“怎么使能”）-> 必须调用 stay_silent，保持安静不打扰。"
+    "12. 自然对话与互动回复：仅当工具列表提供了 reply_and_react 且对方明确是在和小鸭对话、提问、吐槽、夸奖、开玩笑或延续上轮和小鸭的话题时，调用 reply_and_react 用 6~24 字灵动、自然、有温度的小鸭口吻简短回复（禁止书面语/列表/emoji），并配一个最贴切的 emotion。\n",
+    "13. 严格防插嘴：凡是办公室/旁人彼此对话（如“你先去上厕所”“高架堵死了”“把文件发我”）、路人简短应答（如“对”“知道了”“好的”“嗯嗯”“行”）、电视/手机/广播语音、环境杂音、无意义单字语气词或括号里的非人声提示 -> 必须调用 stay_silent，绝不可调用 reply_and_react 或 express_emotion 乱接话。"
 );
 
 pub struct BailianActionRouter {
@@ -153,6 +182,29 @@ impl ActionRouter for BailianActionRouter {
         catalog: &RobotCatalog,
         head_rad: f64,
     ) -> Result<RouteDecision, RouterError> {
+        self.route_with_history(transcript, catalog, head_rad, &[])
+            .await
+    }
+
+    async fn route_with_history(
+        &self,
+        transcript: &str,
+        catalog: &RobotCatalog,
+        head_rad: f64,
+        history: &[ConversationTurn],
+    ) -> Result<RouteDecision, RouterError> {
+        self.route_with_context(transcript, catalog, head_rad, history, true)
+            .await
+    }
+
+    async fn route_with_context(
+        &self,
+        transcript: &str,
+        catalog: &RobotCatalog,
+        head_rad: f64,
+        history: &[ConversationTurn],
+        allow_chat: bool,
+    ) -> Result<RouteDecision, RouterError> {
         let cleaned = transcript.trim();
         if cleaned.is_empty() {
             return Ok(RouteDecision::StaySilent { latency_ms: 0 });
@@ -163,23 +215,31 @@ impl ActionRouter for BailianActionRouter {
             ));
         }
 
+        let allow_react = allow_chat && self.config.chat_react_enabled;
+        let allow_reply = allow_chat && self.config.chat_reply_enabled;
         let tools = catalog.to_openai_tools(
             head_rad,
             true,
             self.config.allow_voice_enable,
-            self.config.chat_react_enabled,
+            allow_react,
+            allow_reply,
         );
         let is_dashscope = self
             .config
             .router_endpoint
             .contains("dashscope.aliyuncs.com");
+        let mut messages = Vec::with_capacity(2 + history.len() * 2);
+        messages.push(json!({ "role": "system", "content": ROUTER_SYSTEM_PROMPT }));
+        for turn in history {
+            messages.push(json!({ "role": "user", "content": turn.user }));
+            messages.push(json!({ "role": "assistant", "content": turn.assistant }));
+        }
+        messages.push(json!({ "role": "user", "content": cleaned }));
+
         let mut payload = json!({
             "model": self.config.router_model,
-            "temperature": 0.0,
-            "messages": [
-                { "role": "system", "content": ROUTER_SYSTEM_PROMPT },
-                { "role": "user", "content": cleaned }
-            ],
+            "temperature": if allow_reply { 0.25 } else { 0.0 },
+            "messages": messages,
             "tools": tools,
             "tool_choice": "required"
         });

@@ -27,9 +27,9 @@ use uuid::Uuid;
 use crate::config::RobotConfig;
 
 pub use choreography::{CUSTOM_ACTIONS, CustomActionSpec, find_custom_action, sample_custom_action};
-pub use router::{ActionRouter, BailianActionRouter, RouteDecision};
+pub use router::{ActionRouter, BailianActionRouter, ConversationTurn, RouteDecision};
 pub use tracker::{
-    OnTrackComplete, TrackMode, TrackOutcome, TrackerStatus, VisualTracker,
+    OnMotionGuard, OnTrackComplete, TrackMode, TrackOutcome, TrackerStatus, VisualTracker,
     match_stop_tracking_phrase,
 };
 
@@ -772,6 +772,7 @@ impl RobotCatalog {
         include_ticket_scan: bool,
         allow_voice_enable: bool,
         chat_react_enabled: bool,
+        chat_reply_enabled: bool,
     ) -> Vec<Value> {
         let mut tools = Vec::new();
         let make_tool = |name: &str, desc: &str, properties: Value, required: Vec<&str>| {
@@ -1053,6 +1054,40 @@ impl RobotCatalog {
             json!({}),
             vec![],
         ));
+
+        if chat_reply_enabled {
+            let emotion_prop = if !self.expressions.is_empty() {
+                let names: Vec<&str> = self
+                    .expressions
+                    .iter()
+                    .filter(|e| ALLOWED_CHAT_REACT_EXPRESSIONS.contains(&e.name.as_str()))
+                    .map(|e| e.name.as_str())
+                    .collect();
+                if names.is_empty() {
+                    json!({ "type": "string", "description": "可选：同步播放的轻微表情" })
+                } else {
+                    json!({
+                        "type": "string",
+                        "enum": names,
+                        "description": "可选：贴合回复语气的同步官方微表情"
+                    })
+                }
+            } else {
+                json!({ "type": "string", "description": "可选：同步播放的轻微表情" })
+            };
+            tools.push(make_tool(
+                "reply_and_react",
+                "用自然俏皮的简短中文口语回复用户（6~24字，纯口语第一人称小鸭口吻，不要书面语/Markdown/emoji），并可同时配一个贴合语气的微表情。凡是用户在和小鸭聊天、提问、吐槽、夸奖、开玩笑或互动（非明确身体指令、非查机票），优先调用它开口回应！",
+                json!({
+                    "speech": {
+                        "type": "string",
+                        "description": "6~24字自然俏皮的中文口语回复（例如：'呜呜我错了，你再教教我嘛！'、'啥呀？快说给我听听！'）"
+                    },
+                    "emotion": emotion_prop
+                }),
+                vec!["speech"],
+            ));
+        }
 
         if chat_react_enabled && !self.expressions.is_empty() {
             let react_entries: Vec<&ExpressionEntry> = self
@@ -1416,7 +1451,11 @@ impl RobotActionGate {
             return false;
         }
         if tool == "chat_react" {
-            return !self.config.chat_react_silent;
+            let silent = args
+                .get("silent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(self.config.chat_react_silent);
+            return !silent;
         }
         if tool == "express_emotion" {
             return true;
@@ -1969,13 +2008,12 @@ impl RobotActionGate {
                             "表情 {name} 不在轻微聊天附和白名单中"
                         )));
                     }
-                    self.run_expression_with_options(
-                        name,
-                        self.config.chat_react_silent,
-                        "chat_react",
-                        &lease,
-                    )
-                    .await
+                    let silent = args
+                        .get("silent")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(self.config.chat_react_silent);
+                    self.run_expression_with_options(name, silent, "chat_react", &lease)
+                        .await
                 }
                 "perform_skill" => {
                     let skill = args
@@ -2686,11 +2724,24 @@ impl RobotActionGate {
     }
 }
 
+/// Normalize common ASR homophones of `"小鸭"` at the beginning of an utterance
+/// (e.g. `"小雅启动"` -> `"小鸭启动"`, `"小安使能"` -> `"小鸭使能"`).
+fn normalize_leading_wake_homophone(s: &str) -> String {
+    let trimmed = s.trim();
+    for bad in ["小雅", "小安", "小丫", "小呀", "小芽", "小亚", "小压", "小娅"] {
+        if let Some(rest) = trimmed.strip_prefix(bad) {
+            return format!("小鸭{rest}");
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// Hard anti-hallucination guard for voice-triggered `enable_robot`.
 /// Even if an LLM proposes `enable_robot`, the raw transcript MUST contain an explicit
 /// power/enable command keyword and MUST NOT contain a negation/relax phrase.
 pub fn match_voice_enable_phrase(transcript: &str) -> bool {
-    let lower = transcript.trim().to_ascii_lowercase();
+    let normalized = normalize_leading_wake_homophone(transcript);
+    let lower = normalized.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
@@ -2785,14 +2836,48 @@ fn strip_voice_punct(s: &str) -> String {
         .to_owned()
 }
 
-/// 0ms filter for pure wake-words / punctuation / single filler syllables (e.g. `"小鸭"`, `"。"`).
-/// Prevents wasting 2–4s in the LLM router (which would otherwise block and swallow the real
-/// command spoken immediately after saying `"小鸭"`!).
-pub fn is_wake_or_noise_only(transcript: &str) -> bool {
-    let cleaned = strip_voice_punct(transcript);
+/// 0ms filter for non-speech ASR noise, parenthetical meta-comments (e.g. `"（无清晰人类说话内容）"`),
+/// punctuation, or single meaningless filler syllables so they NEVER stall the LLM router.
+pub fn is_asr_noise_or_meta(transcript: &str) -> bool {
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if (trimmed.starts_with('（') && trimmed.ends_with('）'))
+        || (trimmed.starts_with('(') && trimmed.ends_with(')'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('【') && trimmed.ends_with('】'))
+    {
+        return true;
+    }
+    const META_PHRASES: &[&str] = &[
+        "无清晰",
+        "没有检测到",
+        "无人声",
+        "无有效语音",
+        "无语音",
+        "环境噪音",
+        "背景噪音",
+        "无法识别语音",
+        "听不清",
+    ];
+    if META_PHRASES.iter().any(|m| trimmed.contains(m)) {
+        return true;
+    }
+    let cleaned = strip_voice_punct(trimmed);
     if cleaned.is_empty() {
         return true;
     }
+    matches!(
+        cleaned.as_str(),
+        "喂" | "嗯" | "啊" | "哦" | "呃" | "哎" | "额" | "呀" | "嘿" | "哈"
+    )
+}
+
+/// 0ms detector for pure wake-word calls (including common ASR homophones like `"小安"`/`"小雅"`/`"小丫"`),
+/// allowing an instant pre-cached `"在呢！"` acknowledgment when idle without touching the LLM.
+pub fn is_pure_wake_call(transcript: &str) -> bool {
+    let cleaned = strip_voice_punct(transcript);
     matches!(
         cleaned.as_str(),
         "小鸭"
@@ -2800,19 +2885,202 @@ pub fn is_wake_or_noise_only(transcript: &str) -> bool {
             | "小鸭小鸭"
             | "鸭子"
             | "鸭鸭"
+            | "小安"
+            | "小雅"
+            | "小丫"
+            | "小呀"
+            | "小芽"
+            | "小亚"
             | "嗨小鸭"
             | "你好小鸭"
-            | "喂"
-            | "嗯"
-            | "啊"
-            | "哦"
-            | "呃"
-            | "哎"
-            | "额"
-            | "呀"
-            | "嘿"
-            | "哈"
+            | "你好小鸭子"
+            | "小鸭你好"
+            | "小鸭子你好"
     )
+}
+
+/// Combined 0ms check for pure wake-words, ASR meta-comments, punctuation, or single fillers.
+pub fn is_wake_or_noise_only(transcript: &str) -> bool {
+    is_asr_noise_or_meta(transcript) || is_pure_wake_call(transcript)
+}
+
+/// Returns `true` when the user explicitly addresses the duck by wake name (e.g. `"小鸭..."`,
+/// `"鸭子..."`, `"鸭鸭..."`, or leading ASR homophones like `"小安，..."` / `"小雅，..."`).
+pub fn contains_wake_word(transcript: &str) -> bool {
+    let cleaned = strip_voice_punct(transcript);
+    if cleaned.is_empty() {
+        return false;
+    }
+    if ["小鸭", "小鸭子", "鸭鸭", "鸭子"]
+        .iter()
+        .any(|w| cleaned.contains(w))
+    {
+        return true;
+    }
+    // Strip optional casual greeting before checking leading homophones so phrases like
+    // "你好小雅，讲个笑话" or "嘿，小安" are caught without false-matching mid-sentence words.
+    let mut rest = cleaned.as_str();
+    loop {
+        let before = rest;
+        rest = rest.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '，' | ',' | '、' | '。' | '!' | '！')
+        });
+        for greet in ["你好", "喂", "嗨", "嘿", "哎", "哈喽", "hello"] {
+            if let Some(after) = rest.strip_prefix(greet)
+                && !after.is_empty()
+            {
+                rest = after;
+            }
+        }
+        if rest == before {
+            break;
+        }
+    }
+    ["小雅", "小安", "小丫", "小呀", "小芽", "小亚", "小压", "小娅"]
+        .iter()
+        .any(|h| rest.starts_with(h))
+}
+
+/// 0ms detector for user phrases that immediately close the active conversation window
+/// (`"安静"`, `"闭嘴"`, `"别说话"`, `"退下"`, `"没事了"`, `"没你事"`, `"别接话"`, `"拜拜"`).
+pub fn match_dismiss_chat_phrase(transcript: &str) -> bool {
+    let cleaned = strip_voice_punct(transcript);
+    if cleaned.is_empty() || cleaned.chars().count() > 12 {
+        return false;
+    }
+    let mut core = cleaned.as_str();
+    loop {
+        let before = core;
+        core = core.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '，' | ',' | '、' | '。' | '!' | '！')
+        });
+        for prefix in [
+            "小鸭小鸭", "小鸭子", "小鸭", "鸭子", "鸭鸭", "小安", "小雅", "小丫", "小呀", "你",
+            "先", "好了", "行了", "请",
+        ] {
+            if let Some(rest) = core.strip_prefix(prefix)
+                && !rest.is_empty()
+            {
+                core = rest;
+            }
+        }
+        if core == before {
+            break;
+        }
+    }
+    let core = strip_voice_punct(core);
+    let core = core
+        .trim_end_matches(['吧', '呀', '啊', '哦', '哈', '呗', '啦', '了'])
+        .trim();
+    matches!(
+        core,
+        "安静"
+            | "安静一下"
+            | "安静一会"
+            | "安静会儿"
+            | "闭嘴"
+            | "别说话"
+            | "不要说话"
+            | "不用说话"
+            | "别插嘴"
+            | "别插话"
+            | "别接话"
+            | "别乱接话"
+            | "不要乱接话"
+            | "不要插嘴"
+            | "退下"
+            | "没事"
+            | "没你事"
+            | "不用理我"
+            | "不用管我"
+            | "去睡"
+            | "睡觉"
+            | "拜拜"
+            | "再见"
+    )
+}
+
+/// Explicit physical-action / multi-step combo intent detector used when `chat_wake_required`
+/// is enabled and the duck is in quiet standby (outside the active conversation window, without
+/// a wake word). Lets unambiguous multi-step commands (`"先坐下，然后翻滚一下，然后再坐下"`,
+/// `"抬头看看"`, `"滑轮站立"`) reach the LLM action router while 0ms-dropping everyday office
+/// chatter (`"知道了"`, `"对。"`, `"你先去上厕所"`, `"南北高架堵死了"`).
+pub fn has_explicit_robot_command_hint(transcript: &str) -> bool {
+    let cleaned = strip_voice_punct(transcript);
+    if cleaned.is_empty() {
+        return false;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    const EXPLICIT_HINTS: &[&str] = &[
+        "坐下", "坐下来", "蹲下", "站起来", "起立", "起身", "翻滚", "打滚", "翻跟头",
+        "翻个跟头", "左转", "右转", "向后转", "往后转", "转圈", "转个圈", "转身", "掉头",
+        "往前走", "向前走", "往后退", "向后退", "走两步", "走三步", "走几步", "向左移",
+        "向右移", "往左移", "往右移", "平移", "滑轮", "捡物", "低头捡", "装死", "左脚踢",
+        "右脚踢", "踢腿", "踢脚", "鞠躬", "跳舞", "扭屁股", "嘲讽", "挑衅", "你过来啊",
+        "抬头", "低头", "转头", "歪头", "点点头", "摇摇头", "张嘴", "张开嘴", "眼神追踪",
+        "跟着我", "跟我走", "走过来", "过来找我", "到我身边", "别跟了", "停止跟随", "使能",
+        "卸力", "回home", "回 home", "回零", "归位",
+    ];
+    EXPLICIT_HINTS.iter().any(|kw| lower.contains(kw))
+}
+
+/// 0ms contextual follow-up fast-path (`"再转一点"`, `"再走一点"`, `"再退一点"`, `"再来一次"`),
+/// reusing the immediately preceding action within 20s so fine adjustments feel instantaneous!
+pub fn match_followup_robot_command(
+    transcript: &str,
+    last_action: Option<&ActionExecutionRecord>,
+    last_action_age_s: f64,
+) -> Option<(String, Value)> {
+    let cleaned = strip_voice_punct(transcript);
+    if cleaned.is_empty() || cleaned.chars().count() > 10 {
+        return None;
+    }
+    let core = cleaned
+        .trim_end_matches(['吧', '呀', '啊', '哦', '哈', '呗'])
+        .trim();
+    match core {
+        "再往前一点" | "再往前点" | "再往前走点" | "再往前走一点" | "再走一点" | "再走点" => {
+            return Some((
+                "walk_short".into(),
+                json!({ "vx": 0.26, "vy": 0.0, "vyaw": 0.0, "seconds": 1.3 }),
+            ));
+        }
+        "再往后一点" | "再退一点" | "再退点" | "再后退一点" => {
+            return Some((
+                "walk_short".into(),
+                json!({ "vx": -0.18, "vy": 0.0, "vyaw": 0.0, "seconds": 1.2 }),
+            ));
+        }
+        _ => {}
+    }
+
+    let prev = last_action.filter(|_| last_action_age_s <= 20.0)?;
+    match core {
+        "再转一点" | "再转点" | "再转一下" | "再拐一点" | "多转一点" => {
+            if prev.tool == "walk_short" {
+                let prev_vyaw = prev.arguments.get("vyaw").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if prev_vyaw.abs() > 0.2 {
+                    let sign = if prev_vyaw > 0.0 { 1.0 } else { -1.0 };
+                    return Some((
+                        "walk_short".into(),
+                        json!({ "vx": 0.0, "vy": 0.0, "vyaw": sign, "seconds": 1.2 }),
+                    ));
+                }
+            }
+            None
+        }
+        "再来一次" | "再来一遍" | "再做一次" | "再来一个" => {
+            if matches!(
+                prev.tool.as_str(),
+                "express_emotion" | "perform_skill" | "perform_custom_action" | "walk_short"
+            ) {
+                Some((prev.tool.clone(), prev.arguments.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// 0ms local fast-path for crisp, unambiguous single-step robot commands so high-frequency controls
@@ -2873,6 +3141,13 @@ pub fn match_fast_robot_command(
             "小鸭子",
             "小鸭",
             "鸭子",
+            "鸭鸭",
+            "小安",
+            "小雅",
+            "小丫",
+            "小呀",
+            "小芽",
+            "小亚",
             "请你",
             "请",
             "帮我",
@@ -3117,7 +3392,7 @@ mod tests {
         let gate = RobotActionGate::with_rpc(cfg, rpc.clone());
         let cat = gate.refresh_catalog().await.unwrap();
 
-        let tools = cat.to_openai_tools(2.5, true, true, true);
+        let tools = cat.to_openai_tools(2.5, true, true, true, true);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
@@ -3559,7 +3834,7 @@ mod tests {
             rpc.clone(),
         );
         let cat = gate.refresh_catalog().await.unwrap();
-        let tools = cat.to_openai_tools(2.5, true, true, true);
+        let tools = cat.to_openai_tools(2.5, true, true, true, true);
         assert!(
             tools
                 .iter()
@@ -3696,6 +3971,33 @@ mod tests {
         assert_eq!(t, "follow_me");
         let (t, _) = match_fast_robot_command("小鸭子你好，跟着我走。", false, true).unwrap();
         assert_eq!(t, "follow_me");
+        // ASR homophone wake-word tolerance ("小安" / "小雅" -> "小鸭")
+        let (t, _) = match_fast_robot_command("小安，跟着我。", false, true).unwrap();
+        assert_eq!(t, "follow_me");
+        let (t, a) = match_fast_robot_command("小雅，向右转", false, true).unwrap();
+        assert_eq!(t, "walk_short");
+        assert_eq!(a["vyaw"], -1.0);
+
+        // Parenthetical ASR meta-comments must be dropped in 0ms without hitting LLM
+        assert!(is_asr_noise_or_meta("（无清晰人类说话内容）"));
+        assert!(is_asr_noise_or_meta("(无语音)"));
+        assert!(is_pure_wake_call("小鸭"));
+        assert!(is_pure_wake_call("小安"));
+
+        // 0ms contextual follow-up commands reuse the previous turn's direction
+        let prev_right = ActionExecutionRecord {
+            tool: "walk_short".into(),
+            arguments: json!({ "vx": 0.0, "vy": 0.0, "vyaw": -1.0, "seconds": 2.3 }),
+            accepted: true,
+            status: "completed".into(),
+            message: "ok".into(),
+            audible: false,
+        };
+        let (t, a) = match_followup_robot_command("再转一点", Some(&prev_right), 4.0).unwrap();
+        assert_eq!(t, "walk_short");
+        assert_eq!(a["vyaw"], -1.0);
+        assert_eq!(a["seconds"], 1.2);
+        assert!(match_followup_robot_command("再转一点", Some(&prev_right), 30.0).is_none());
 
         let (t, _) = match_fast_robot_command("过来找我", false, true).unwrap();
         assert_eq!(t, "come_to_me");
@@ -3720,5 +4022,36 @@ mod tests {
         assert!(match_fast_robot_command("站起来，然后大笑", false, true).is_none());
         assert!(match_fast_robot_command("你能向右转吗", false, true).is_none());
         assert!(match_fast_robot_command("它现在还没有使能", false, true).is_none());
+
+        // Homophone voice enable ("小雅启动" / "小安使能") must work reliably!
+        assert!(match_voice_enable_phrase("小雅启动"));
+        assert!(match_voice_enable_phrase("小安使能"));
+        assert_eq!(
+            match_fast_robot_command("小雅启动", false, true).unwrap().0,
+            "enable_robot"
+        );
+
+        // Wake-word detection, dismiss phrases, and explicit physical action hints
+        assert!(contains_wake_word("小鸭，讲个笑话"));
+        assert!(contains_wake_word("小安，你懂我吗"));
+        assert!(contains_wake_word("你好小雅，今天咋样"));
+        assert!(!contains_wake_word("这不就是小时候烤鸭的味儿嘛"));
+        assert!(!contains_wake_word("你先去上厕所，等会儿我再给你说。"));
+        assert!(!contains_wake_word("南北高架和匝道都堵死了。"));
+
+        assert!(match_dismiss_chat_phrase("安静"));
+        assert!(match_dismiss_chat_phrase("小鸭闭嘴"));
+        assert!(match_dismiss_chat_phrase("没事了"));
+        assert!(match_dismiss_chat_phrase("小鸭退下吧"));
+        assert!(match_dismiss_chat_phrase("别乱接话"));
+        assert!(!match_dismiss_chat_phrase("你先去上厕所"));
+        assert!(!match_dismiss_chat_phrase("小鸭往前走"));
+
+        assert!(has_explicit_robot_command_hint("先坐下，然后翻滚一下，然后再坐下"));
+        assert!(has_explicit_robot_command_hint("抬头看看"));
+        assert!(!has_explicit_robot_command_hint("对。"));
+        assert!(!has_explicit_robot_command_hint("知道了"));
+        assert!(!has_explicit_robot_command_hint("你先去上厕所，等会儿我再给你说。"));
+        assert!(!has_explicit_robot_command_hint("南北高架和匝道都堵死了。"));
     }
 }

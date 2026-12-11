@@ -300,4 +300,4 @@ cargo test --test pipeline_integration test_live_edge_tts_and_symphonia_decode -
 仓库内嵌的第三方 ONNX 模型权重保留其上游宽松协议（均与 GPL-3.0 兼容）：
 - `assets/silero_vad.onnx`：[Silero VAD](https://github.com/snakers4/silero-vad)（MIT License）
 - `assets/face_detection_yunet_2023mar.onnx`：[OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo)（MIT License）
-- `assets/yolox_nano.onnx`：[Megvii YOLOX-Nano](https://github.com/Megvii-BaseDetection/YOLOX)（Apache License 2.0）
+- `assets/nanodet_plus_m_320.onnx`：[RangiLyu NanoDet-Plus](https://github.com/RangiLyu/nanodet)（Apache License 2.0）

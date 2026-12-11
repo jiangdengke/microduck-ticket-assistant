@@ -373,6 +373,12 @@ pub struct RobotConfig {
     pub chat_react_silent: bool,
     pub chat_react_cooldown_s: f64,
     pub chat_react_min_chars: usize,
+    pub chat_reply_enabled: bool,
+    pub chat_wake_required: bool,
+    pub chat_window_s: f64,
+    pub wake_ack_text: String,
+    pub context_turns: usize,
+    pub context_ttl_s: f64,
     pub tof_socket_path: String,
     pub track_face_threshold: f32,
     pub eye_track_max_s: f64,
@@ -414,6 +420,12 @@ impl Default for RobotConfig {
             chat_react_silent: false,
             chat_react_cooldown_s: 6.0,
             chat_react_min_chars: 3,
+            chat_reply_enabled: true,
+            chat_wake_required: true,
+            chat_window_s: 25.0,
+            wake_ack_text: "在呢！".into(),
+            context_turns: 6,
+            context_ttl_s: 90.0,
             tof_socket_path: "/run/tofd/tof.sock".into(),
             track_face_threshold: 0.55,
             eye_track_max_s: 90.0,
@@ -423,9 +435,9 @@ impl Default for RobotConfig {
             come_slow_tof_mm: 650.0,
             come_stop_face_h: 0.38,
             follow_me_max_s: 180.0,
-            follow_hold_tof_mm: 500.0,
-            follow_resume_tof_mm: 660.0,
-            follow_person_threshold: 0.32,
+            follow_hold_tof_mm: 420.0,
+            follow_resume_tof_mm: 520.0,
+            follow_person_threshold: 0.35,
         }
     }
 }
@@ -687,6 +699,14 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
         env.f64("ROBOT_CHAT_REACT_COOLDOWN_S", cfg.robot.chat_react_cooldown_s);
     cfg.robot.chat_react_min_chars =
         env.usize("ROBOT_CHAT_REACT_MIN_CHARS", cfg.robot.chat_react_min_chars);
+    cfg.robot.chat_reply_enabled =
+        env.bool("ROBOT_CHAT_REPLY_ENABLED", cfg.robot.chat_reply_enabled);
+    cfg.robot.chat_wake_required =
+        env.bool("ROBOT_CHAT_WAKE_REQUIRED", cfg.robot.chat_wake_required);
+    cfg.robot.chat_window_s = env.f64("ROBOT_CHAT_WINDOW_S", cfg.robot.chat_window_s);
+    cfg.robot.wake_ack_text = env.string("ROBOT_WAKE_ACK_TEXT", cfg.robot.wake_ack_text.clone());
+    cfg.robot.context_turns = env.usize("ROBOT_CONTEXT_TURNS", cfg.robot.context_turns);
+    cfg.robot.context_ttl_s = env.f64("ROBOT_CONTEXT_TTL_S", cfg.robot.context_ttl_s);
     cfg.robot.tof_socket_path = env.string("ROBOT_TOF_SOCKET_PATH", cfg.robot.tof_socket_path.clone());
     cfg.robot.eye_track_max_s = env.f64("ROBOT_EYE_TRACK_MAX_S", cfg.robot.eye_track_max_s);
     cfg.robot.come_to_me_max_s = env.f64("ROBOT_COME_TO_ME_MAX_S", cfg.robot.come_to_me_max_s);

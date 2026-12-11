@@ -2,6 +2,7 @@
 //! Mic VAD -> Soft Ack Chime / ASR Keyword Gate -> Parallel Cached Prompt + Camera Capture ->
 //! Aliyun Bailian Agent -> V17 Lounge Distance -> TTS -> HAT Speaker (with echo suppression).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -28,10 +29,13 @@ use crate::hardware::{
 };
 use crate::lounge::{LoungeDistanceCatalog, extract_gate_from_text};
 use crate::robot::{
-    ActionExecutionRecord, ActionRouter, BailianActionRouter, CUSTOM_ACTIONS, OnTrackComplete,
-    RobotActionGate, RobotError, RouteDecision, SequenceStep, TrackMode, TrackOutcome,
-    VisualTracker, find_custom_action, is_wake_or_noise_only, match_fast_robot_command,
-    match_instant_relax_phrase, match_stop_tracking_phrase, match_voice_enable_phrase,
+    ActionExecutionRecord, ActionRouter, BailianActionRouter, CUSTOM_ACTIONS, ConversationTurn,
+    OnTrackComplete, RobotActionGate, RobotError, RouteDecision, SequenceStep, TrackMode,
+    TrackOutcome, VisualTracker, contains_wake_word, find_custom_action,
+    has_explicit_robot_command_hint, is_asr_noise_or_meta, is_pure_wake_call,
+    is_wake_or_noise_only, match_dismiss_chat_phrase, match_fast_robot_command,
+    match_followup_robot_command, match_instant_relax_phrase, match_stop_tracking_phrase,
+    match_voice_enable_phrase,
 };
 use crate::tts::{AudioFormat, TTSAudio, TTSEngine, TTSOptions, build_tts_engine};
 
@@ -143,9 +147,13 @@ pub struct TicketAssistantPipeline {
     asr_lock: Mutex<()>,
     pending_voice_segment: StdMutex<Option<SpeechSegment>>,
     prompt_cache: Mutex<Option<(String, TTSAudio)>>,
+    wake_ack_cache: Mutex<Option<(String, TTSAudio)>>,
     ack_tone_pcm: Vec<u8>,
     last_trigger_mono: StdMutex<Option<Instant>>,
     last_chat_react_mono: StdMutex<Option<Instant>>,
+    last_wake_ack_mono: StdMutex<Option<Instant>>,
+    chat_window_until: StdMutex<Option<Instant>>,
+    conversation_history: StdMutex<VecDeque<ConversationTurn>>,
     started: AtomicBool,
 }
 
@@ -257,6 +265,10 @@ impl TicketAssistantPipeline {
             let tof = TofStream::new(&config.robot.tof_socket_path);
             let tof_dyn: Arc<dyn TofProvider> = tof.clone();
             let tracker = VisualTracker::new(Arc::clone(gate), Arc::clone(&camera), tof_dyn);
+            let mic_for_tracker = Arc::clone(&microphone);
+            tracker.set_on_motion_guard(Arc::new(move |moving| {
+                mic_for_tracker.set_motion_noise_guard(moving);
+            }));
             (Some(tof), Some(tracker))
         } else {
             (None, None)
@@ -283,9 +295,13 @@ impl TicketAssistantPipeline {
             asr_lock: Mutex::new(()),
             pending_voice_segment: StdMutex::new(None),
             prompt_cache: Mutex::new(None),
+            wake_ack_cache: Mutex::new(None),
             ack_tone_pcm,
             last_trigger_mono: StdMutex::new(None),
             last_chat_react_mono: StdMutex::new(None),
+            last_wake_ack_mono: StdMutex::new(None),
+            chat_window_until: StdMutex::new(None),
+            conversation_history: StdMutex::new(VecDeque::new()),
             started: AtomicBool::new(false),
         })
     }
@@ -337,6 +353,22 @@ impl TicketAssistantPipeline {
                     Ok(None) => {}
                     Err(e) => {
                         debug!("提示语 TTS 预热跳过（首次触发时会自动重试）: {e}");
+                    }
+                }
+            });
+        }
+
+        if self.robot_gate.is_some() && !self.config.robot.wake_ack_text.trim().is_empty() {
+            let pipe = Arc::clone(self);
+            let wake_text = self.config.robot.wake_ack_text.trim().to_owned();
+            tokio::spawn(async move {
+                match pipe.get_or_synthesize_wake_ack(&wake_text).await {
+                    Ok(Some(audio)) => {
+                        info!("唤醒应答 TTS 缓存预热完成 ({:?}, {} bytes)", wake_text, audio.data.len());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        debug!("唤醒应答 TTS 预热跳过: {e}");
                     }
                 }
             });
@@ -507,10 +539,14 @@ impl TicketAssistantPipeline {
             let s = self.state.lock().unwrap();
             (s.last_action.clone(), s.last_action_at)
         };
+        let chat_rem = self.chat_window_remaining_s();
         json!({
             "enabled": true,
             "router_enabled": self.action_router.is_some(),
             "router_model": self.action_router.as_ref().map(|r| r.model_name()).unwrap_or("disabled"),
+            "chat_wake_required": self.config.robot.chat_wake_required,
+            "chat_window_active": chat_rem > 0.0,
+            "chat_window_remaining_s": (chat_rem * 10.0).round() / 10.0,
             "head_rad": gate.head_rad(),
             "readiness": readiness,
             "catalog": catalog,
@@ -714,10 +750,17 @@ impl TicketAssistantPipeline {
                 }
             } else {
                 let aud = gate.is_tool_audible(tool, args);
+                let walks = tool == "walk_short";
                 if aud {
                     self.microphone.begin_suppress();
                 }
+                if walks {
+                    self.microphone.set_motion_noise_guard(true);
+                }
                 let r = gate.execute_tool(tool, args).await;
+                if walks {
+                    self.microphone.set_motion_noise_guard(false);
+                }
                 if aud {
                     self.microphone.end_suppress(None);
                 }
@@ -873,11 +916,16 @@ impl TicketAssistantPipeline {
             return Ok(resp);
         }
 
-        if let Some((tool, arguments)) = match_fast_robot_command(
-            cleaned,
-            self.is_tracking_active(),
-            self.config.robot.allow_voice_enable,
-        ) {
+        let (last_act, last_age) = self.last_action_snapshot();
+        if let Some((tool, arguments)) =
+            match_followup_robot_command(cleaned, last_act.as_ref(), last_age).or_else(|| {
+                match_fast_robot_command(
+                    cleaned,
+                    self.is_tracking_active(),
+                    self.config.robot.allow_voice_enable,
+                )
+            })
+        {
             let mut resp = json!({
                 "ok": true,
                 "text": cleaned,
@@ -927,8 +975,9 @@ impl TicketAssistantPipeline {
             return Ok(resp);
         }
 
+        let history = self.recent_turns();
         let decision = router
-            .route(cleaned, &catalog, gate.head_rad())
+            .route_with_history(cleaned, &catalog, gate.head_rad(), &history)
             .await
             .map_err(|e| e.to_string())?;
         match decision {
@@ -1005,6 +1054,9 @@ impl TicketAssistantPipeline {
                         "follow_me" => self.start_visual_tracking(TrackMode::FollowMe).await,
                         "stop_tracking" => {
                             Ok(self.stop_visual_tracking("HTTP 路由停止追踪").await)
+                        }
+                        "reply_and_react" => {
+                            self.execute_reply_and_react(gate, cleaned, &arguments).await
                         }
                         _ => self.execute_robot_tool(&tool, &arguments).await,
                     };
@@ -1183,6 +1235,203 @@ impl TicketAssistantPipeline {
             handle.finish().await;
         }
         res
+    }
+
+    async fn get_or_synthesize_wake_ack(&self, text: &str) -> Result<Option<TTSAudio>, String> {
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        {
+            let guard = self.wake_ack_cache.lock().await;
+            if let Some((cached_text, audio)) = guard.as_ref()
+                && cached_text == cleaned
+            {
+                return Ok(Some(audio.clone()));
+            }
+        }
+        let audio = self
+            .tts
+            .synthesize(cleaned)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut guard = self.wake_ack_cache.lock().await;
+        *guard = Some((cleaned.to_owned(), audio.clone()));
+        Ok(Some(audio))
+    }
+
+    async fn play_cached_wake_ack(&self) {
+        let wake_text = self.config.robot.wake_ack_text.trim().to_owned();
+        if wake_text.is_empty() {
+            return;
+        }
+        if let Ok(slot) = self.last_wake_ack_mono.lock()
+            && let Some(prev) = *slot
+            && prev.elapsed() < Duration::from_millis(3500)
+        {
+            return;
+        }
+        if let Ok(mut slot) = self.last_wake_ack_mono.lock() {
+            *slot = Some(Instant::now());
+        }
+        if let Ok(Some(audio)) = self.get_or_synthesize_wake_ack(&wake_text).await {
+            self.microphone.begin_suppress();
+            let _ = self.play_tts_with_lip_sync(&audio).await;
+            self.microphone.end_suppress(Some(0.35));
+        }
+    }
+
+    fn chat_window_remaining_s(&self) -> f64 {
+        let now = Instant::now();
+        self.chat_window_until
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .and_then(|until| until.checked_duration_since(now))
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    fn is_chat_window_active(&self) -> bool {
+        self.chat_window_remaining_s() > 0.0
+    }
+
+    fn refresh_chat_window(&self) {
+        let secs = self.config.robot.chat_window_s;
+        if secs <= 0.0 {
+            return;
+        }
+        let dur = Duration::from_secs_f64(secs.clamp(1.0, 300.0));
+        if let Ok(mut slot) = self.chat_window_until.lock() {
+            *slot = Some(Instant::now() + dur);
+        }
+    }
+
+    fn close_chat_window(&self) {
+        if let Ok(mut slot) = self.chat_window_until.lock() {
+            *slot = None;
+        }
+    }
+
+    fn record_turn(&self, user: &str, assistant: &str) {
+        let max_turns = self.config.robot.context_turns;
+        if max_turns == 0 {
+            return;
+        }
+        let ttl = Duration::from_secs_f64(self.config.robot.context_ttl_s.max(5.0));
+        if let Ok(mut hist) = self.conversation_history.lock() {
+            while let Some(front) = hist.front() {
+                if front.at.elapsed() > ttl {
+                    hist.pop_front();
+                } else {
+                    break;
+                }
+            }
+            hist.push_back(ConversationTurn {
+                user: user.trim().to_owned(),
+                assistant: assistant.trim().to_owned(),
+                at: Instant::now(),
+            });
+            while hist.len() > max_turns {
+                hist.pop_front();
+            }
+        }
+    }
+
+    fn recent_turns(&self) -> Vec<ConversationTurn> {
+        let max_turns = self.config.robot.context_turns;
+        if max_turns == 0 {
+            return Vec::new();
+        }
+        let ttl = Duration::from_secs_f64(self.config.robot.context_ttl_s.max(5.0));
+        self.conversation_history
+            .lock()
+            .map(|h| {
+                h.iter()
+                    .filter(|t| t.at.elapsed() <= ttl)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn last_action_snapshot(&self) -> (Option<ActionExecutionRecord>, f64) {
+        let Ok(s) = self.state.lock() else {
+            return (None, f64::INFINITY);
+        };
+        if s.last_action_at <= 0.0 {
+            return (None, f64::INFINITY);
+        }
+        let age = (unix_now_f64() - s.last_action_at).max(0.0);
+        (s.last_action.clone(), age)
+    }
+
+    async fn execute_reply_and_react(
+        &self,
+        gate: &Arc<RobotActionGate>,
+        transcript: &str,
+        arguments: &Value,
+    ) -> Result<ActionExecutionRecord, RobotError> {
+        let raw_speech = arguments
+            .get("speech")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let speech: String = raw_speech
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect();
+        let emotion = arguments
+            .get("emotion")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned);
+
+        if speech.is_empty() {
+            return Err(RobotError::Denied("reply_and_react 缺少回复文本".into()));
+        }
+
+        let summary = match &emotion {
+            Some(em) => format!("{speech} [表情:{em}]"),
+            None => speech.clone(),
+        };
+        self.record_turn(transcript, &summary);
+
+        // During active tracking (EyeTrack / FollowMe), keep visual lock uninterrupted and
+        // speak with real-time beak lip-sync! When idle and motion-ready, pair a silent
+        // head/body micro-expression concurrently with spoken lip-sync!
+        if !self.is_tracking_active()
+            && let Some(em) = emotion.as_deref()
+            && gate.readiness().await.motion_ready
+        {
+            let react_args = json!({ "emotion": em, "silent": true });
+            let speak_fut = self.speak_text(&speech);
+            let react_fut = self.execute_robot_tool("chat_react", &react_args);
+            let (sr, _) = tokio::join!(speak_fut, react_fut);
+            if let Err(e) = sr {
+                debug!("口语对话播报失败: {e}");
+            }
+        } else if let Err(e) = self.speak_text(&speech).await {
+            debug!("口语对话播报失败: {e}");
+        }
+
+        let rec = ActionExecutionRecord {
+            tool: "reply_and_react".into(),
+            arguments: arguments.clone(),
+            accepted: true,
+            status: "spoken".into(),
+            message: summary,
+            audible: true,
+        };
+        if let Ok(mut s) = self.state.lock() {
+            s.last_action = Some(rec.clone());
+            s.last_action_at = unix_now_f64();
+        }
+        Ok(rec)
     }
 
     pub async fn speak_text(&self, text: &str) -> Result<(), PipelineError> {
@@ -1525,6 +1774,7 @@ impl TicketAssistantPipeline {
             return;
         }
         if tool == "relax_robot" {
+            self.close_chat_window();
             match self.relax_robot_motion().await {
                 Ok(rec) => {
                     info!("语音触发卸力完成: {}", rec.message);
@@ -1545,6 +1795,7 @@ impl TicketAssistantPipeline {
             match self.start_visual_tracking(mode).await {
                 Ok(rec) => {
                     info!("语音触发视觉追踪已启动: {} ({})", rec.tool, rec.message);
+                    self.record_turn(transcript, &format!("[已启动{}]", mode.label()));
                     if mode == TrackMode::FollowMe {
                         let pipe = Arc::clone(self);
                         tokio::spawn(async move {
@@ -1568,8 +1819,20 @@ impl TicketAssistantPipeline {
         if tool == "stop_tracking" {
             let rec = self.stop_visual_tracking("语音指令停止追踪").await;
             info!("语音触发停止视觉追踪: {}", rec.message);
+            self.record_turn(transcript, "[已停止追踪]");
             if rec.status == "stopped" {
                 let _ = self.speak_text("好的，已停下。").await;
+            }
+            return;
+        }
+        if tool == "reply_and_react" {
+            if !self.config.robot.chat_reply_enabled {
+                debug!("自然口语对话已关闭，跳过 reply_and_react");
+                return;
+            }
+            match self.execute_reply_and_react(gate, transcript, arguments).await {
+                Ok(rec) => info!("自然口语对话完成: {} ({:?})", rec.message, transcript),
+                Err(e) => debug!("自然口语对话跳过: {e}"),
             }
             return;
         }
@@ -1615,7 +1878,13 @@ impl TicketAssistantPipeline {
             return;
         }
         match self.execute_robot_tool(tool, arguments).await {
-            Ok(rec) => info!("语音触发机器人动作完成: {} ({})", rec.tool, rec.message),
+            Ok(rec) => {
+                info!("语音触发机器人动作完成: {} ({})", rec.tool, rec.message);
+                self.record_turn(
+                    transcript,
+                    &format!("[已执行 {}: {} ({})]", rec.tool, rec.arguments, rec.message),
+                );
+            }
             Err(e) => {
                 warn!("语音触发机器人动作被拦截/失败: {e}");
                 if self.config.robot.speak_on_denied {
@@ -1666,6 +1935,7 @@ impl TicketAssistantPipeline {
             let transcript = asr_res.text.trim().to_owned();
             // 0ms emergency relax fast-path before LLM or ticket routing
             if self.robot_gate.is_some() && match_instant_relax_phrase(&transcript) {
+                self.close_chat_window();
                 info!(
                     "语音命中即时卸力口令 ({}ms): {:?} -> 立即执行 robot.relax",
                     asr_res.latency_ms, transcript
@@ -1708,11 +1978,10 @@ impl TicketAssistantPipeline {
             }
 
             let robot_routing = self.robot_gate.is_some() && self.action_router.is_some();
-            // 0ms ignore for pure wake words / punctuation (e.g. "小鸭", "。") so they never
-            // stall the pipeline for 3s in LLM and swallow the real command that follows!
-            if robot_routing && is_wake_or_noise_only(&transcript) {
+            // 0ms drop for non-speech ASR noise & meta-comments (e.g. "（无清晰人类说话内容）", "。").
+            if robot_routing && is_asr_noise_or_meta(&transcript) {
                 info!(
-                    "纯唤醒词/语气词 ({}ms): {:?} -> 0ms 快速放行",
+                    "非人声/元文本 ({}ms): {:?} -> 0ms 静默过滤",
                     asr_res.latency_ms,
                     if transcript.is_empty() {
                         "(空)"
@@ -1729,6 +1998,59 @@ impl TicketAssistantPipeline {
                 if let Some(h) = cue_handle {
                     let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
                 }
+                return;
+            }
+            // 0ms dismiss phrase: immediately close the active conversation window without talking back.
+            if robot_routing
+                && (self.is_chat_window_active() || contains_wake_word(&transcript))
+                && match_dismiss_chat_phrase(&transcript)
+            {
+                self.close_chat_window();
+                info!(
+                    "语音命中静默/退下口令 ({}ms): {:?} -> 立即关闭连续对话窗口",
+                    asr_res.latency_ms, transcript
+                );
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.last_transcript = transcript;
+                    s.last_keyword = "robot:dismiss_chat".into();
+                    s.last_transcript_at = unix_now_f64();
+                }
+                if let Some(h) = cue_handle {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+                }
+                return;
+            }
+            // 0ms wake-word handling: if a follow-up command is already queued, skip speaking and
+            // execute it immediately; otherwise answer warmly with pre-cached "在呢！" when idle,
+            // and open/refresh the active conversation window for effortless multi-turn chat!
+            if robot_routing && is_pure_wake_call(&transcript) {
+                let has_pending = self
+                    .pending_voice_segment
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                info!(
+                    "纯唤醒词 ({}ms): {:?} -> 0ms 响应并开启 {:.0}s 连续对话窗口 (pending={})",
+                    asr_res.latency_ms,
+                    transcript,
+                    self.config.robot.chat_window_s.max(0.0),
+                    has_pending
+                );
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.last_transcript = transcript.clone();
+                    s.last_keyword = "robot:wake_ack".into();
+                    s.last_transcript_at = unix_now_f64();
+                }
+                if let Some(h) = cue_handle {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+                }
+                if !has_pending && !self.is_tracking_active() {
+                    self.play_cached_wake_ack().await;
+                    self.record_turn(&transcript, self.config.robot.wake_ack_text.trim());
+                }
+                self.refresh_chat_window();
                 return;
             }
 
@@ -1751,6 +2073,7 @@ impl TicketAssistantPipeline {
                 s.last_transcript_at = unix_now_f64();
             }
 
+            let (last_act, last_age) = self.last_action_snapshot();
             if let Some(kw) = matched {
                 info!(
                     "语音转写命中机票关键词 [{}] ({}ms): {:?} -> 快速触发机票识别",
@@ -1761,11 +2084,15 @@ impl TicketAssistantPipeline {
                     "用户语音指令：「{transcript}」。请从相机画面中提取机票或登机牌信息并简短中文播报。"
                 ));
             } else if let Some(gate) = &self.robot_gate
-                && let Some((tool, arguments)) = match_fast_robot_command(
-                    &transcript,
-                    self.is_tracking_active(),
-                    self.config.robot.allow_voice_enable,
-                )
+                && let Some((tool, arguments)) =
+                    match_followup_robot_command(&transcript, last_act.as_ref(), last_age)
+                        .or_else(|| {
+                            match_fast_robot_command(
+                                &transcript,
+                                self.is_tracking_active(),
+                                self.config.robot.allow_voice_enable,
+                            )
+                        })
             {
                 info!(
                     "语音命中 0ms 本地直通指令 (ASR {}ms): {:?} -> {}({})",
@@ -1779,6 +2106,11 @@ impl TicketAssistantPipeline {
                 }
                 self.dispatch_voice_robot_action(gate, &transcript, &tool, &arguments)
                     .await;
+                if tool == "relax_robot" {
+                    self.close_chat_window();
+                } else if tool != "stop_tracking" {
+                    self.refresh_chat_window();
+                }
                 return;
             } else if let (Some(gate), Some(router)) = (&self.robot_gate, &self.action_router) {
                 if transcript.is_empty() {
@@ -1788,11 +2120,29 @@ impl TicketAssistantPipeline {
                     }
                     return;
                 }
+                let has_wake = contains_wake_word(&transcript);
+                let in_window = self.is_chat_window_active();
+                let allow_chat = !self.config.robot.chat_wake_required || has_wake || in_window;
+                let explicit_hint = has_explicit_robot_command_hint(&transcript);
+                if !allow_chat && !explicit_hint {
+                    info!(
+                        "待机静默拦截（未唤醒且非显式指令, {}ms）: {:?} -> 0ms 忽略",
+                        asr_res.latency_ms, transcript
+                    );
+                    if let Some(h) = cue_handle {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+                    }
+                    return;
+                }
                 if gate.catalog().is_empty() {
                     let _ = gate.refresh_catalog().await;
                 }
                 let catalog = gate.catalog();
-                match router.route(&transcript, &catalog, gate.head_rad()).await {
+                let history = self.recent_turns();
+                match router
+                    .route_with_context(&transcript, &catalog, gate.head_rad(), &history, allow_chat)
+                    .await
+                {
                     Ok(RouteDecision::StaySilent { latency_ms }) => {
                         info!(
                             "语音经大模型路由判定为静默忽略 (ASR {}ms + LLM {}ms): {:?}",
@@ -1819,15 +2169,45 @@ impl TicketAssistantPipeline {
                         arguments,
                         latency_ms,
                     }) => {
+                        if !allow_chat && matches!(tool.as_str(), "reply_and_react" | "chat_react") {
+                            info!(
+                                "待机拦截闲聊工具 ({tool}, ASR {}ms + LLM {}ms): {:?}",
+                                asr_res.latency_ms, latency_ms, transcript
+                            );
+                            if let Some(h) = cue_handle {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+                            }
+                            return;
+                        }
                         info!(
-                            "语音经大模型路由命中机器人动作 (ASR {}ms + LLM {}ms): {:?} -> {}({})",
-                            asr_res.latency_ms, latency_ms, transcript, tool, arguments
+                            "语音经大模型路由命中机器人动作 (ASR {}ms + LLM {}ms, chat_window={}): {:?} -> {}({})",
+                            asr_res.latency_ms, latency_ms, in_window, transcript, tool, arguments
                         );
                         if let Some(h) = cue_handle {
                             let _ = tokio::time::timeout(Duration::from_millis(1500), h).await;
                         }
                         self.dispatch_voice_robot_action(gate, &transcript, &tool, &arguments)
                             .await;
+                        if tool == "relax_robot" {
+                            self.close_chat_window();
+                        } else if allow_chat
+                            || has_wake
+                            || matches!(
+                                tool.as_str(),
+                                "walk_short"
+                                    | "sit_down"
+                                    | "stand_up"
+                                    | "perform_skill"
+                                    | "perform_custom_action"
+                                    | "run_sequence"
+                                    | "follow_me"
+                                    | "come_to_me"
+                                    | "start_eye_tracking"
+                                    | "enable_robot"
+                            )
+                        {
+                            self.refresh_chat_window();
+                        }
                         return;
                     }
                     Err(e) => {
