@@ -17,4 +17,4 @@ pub use microphone::{
     pcm16_to_wav, resolve_hat_device,
 };
 pub use speaker::{SpeakerBackend, SpeakerError, SpeakerPlayer, build_soft_ack_tone_pcm16};
-pub use tof::{TofFrame, TofProvider, TofSnapshot, TofStream};
+pub use tof::{TofFrame, TofProvider, TofSnapshot, TofStream, TofTarget};

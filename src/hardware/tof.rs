@@ -17,6 +17,16 @@ use tracing::{debug, info, warn};
 /// Maximum age before a cached ToF reading is considered stale.
 const TOF_STALE_AFTER: Duration = Duration::from_millis(800);
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct TofTarget {
+    /// Foreground cluster distance in mm (30th percentile of foreground hits).
+    pub distance_mm: f64,
+    /// Normalized horizontal center in `0.0..=1.0` (`0.0` = left edge, `0.5` = center, `1.0` = right edge).
+    pub cx: f32,
+    /// Number of valid 8×8 zones belonging to the foreground cluster.
+    pub cell_count: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TofFrame {
@@ -44,6 +54,61 @@ impl TofFrame {
     /// Upper-center distance in mm for close-up face/hand proximity checks (e.g. eye-tracking shy egg).
     pub fn upper_center_distance_mm(&self) -> Option<f64> {
         self.window_percentile_mm(0..=4, 1..=5, 0.35, 80)
+    }
+
+    /// Estimate the nearest foreground person/leg cluster across valid non-bezel, non-floor zones
+    /// (`rows 0..=4`, `cols 0..=5`, distances `150..=2200mm`) for close-range backup steering in
+    /// `FollowMe` mode when only the user's legs/back fill the camera view.
+    pub fn foreground_target(&self) -> Option<TofTarget> {
+        let rows = self.rows as usize;
+        let cols = self.cols as usize;
+        if rows < 6 || cols < 6 || self.distance_mm.len() < rows * cols || self.status.len() < rows * cols {
+            return None;
+        }
+        let mut hits: Vec<(usize, i16)> = Vec::with_capacity(30);
+        for r in 0..=4 {
+            for c in 0..=5 {
+                let idx = r * cols + c;
+                let st = self.status[idx];
+                let d = self.distance_mm[idx];
+                if matches!(st, 5 | 9) && (150..=2200).contains(&d) {
+                    hits.push((c, d));
+                }
+            }
+        }
+        if hits.len() < 3 {
+            return None;
+        }
+        let mut dists: Vec<i16> = hits.iter().map(|&(_, d)| d).collect();
+        dists.sort_unstable();
+        let near_pos = ((dists.len() - 1) as f64 * 0.20).round() as usize;
+        let d_near = dists[near_pos.min(dists.len() - 1)];
+
+        // Gather all zones belonging to the foreground cluster within +320mm of nearest hit.
+        let mut fg_dists = Vec::with_capacity(hits.len());
+        let mut weighted_col = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+        for &(c, d) in &hits {
+            if d <= d_near.saturating_add(320) {
+                fg_dists.push(d);
+                let w = 1.0 / (d.max(150) as f64);
+                let col_norm = (c as f64 + 0.5) / 6.0;
+                weighted_col += col_norm * w;
+                weight_sum += w;
+            }
+        }
+        if fg_dists.len() < 3 || weight_sum <= 1e-9 {
+            return None;
+        }
+        fg_dists.sort_unstable();
+        let p30 = ((fg_dists.len() - 1) as f64 * 0.30).round() as usize;
+        let distance_mm = fg_dists[p30.min(fg_dists.len() - 1)] as f64;
+        let cx = (weighted_col / weight_sum).clamp(0.0, 1.0) as f32;
+        Some(TofTarget {
+            distance_mm,
+            cx,
+            cell_count: fg_dists.len(),
+        })
     }
 
     fn window_percentile_mm(
@@ -108,6 +173,14 @@ impl TofSnapshot {
     pub fn upper_center_distance_mm(&self) -> Option<f64> {
         if self.is_fresh() {
             self.frame.upper_center_distance_mm()
+        } else {
+            None
+        }
+    }
+
+    pub fn foreground_target(&self) -> Option<TofTarget> {
+        if self.is_fresh() {
+            self.frame.foreground_target()
         } else {
             None
         }
@@ -311,5 +384,28 @@ mod tests {
             ..Default::default()
         };
         assert!(bad.front_distance_mm().is_none());
+        assert!(bad.foreground_target().is_none());
+
+        // Foreground cluster on the right (cols 4..5 @ ~750mm) against a 2800mm far wall.
+        let mut right_person = TofFrame {
+            rows: 8,
+            cols: 8,
+            distance_mm: vec![2800; 64],
+            status: vec![5; 64],
+            ..Default::default()
+        };
+        for r in 1..=5 {
+            right_person.distance_mm[r * 8 + 4] = 740;
+            right_person.distance_mm[r * 8 + 5] = 780;
+            // Right housing bezel reflection must be ignored.
+            right_person.distance_mm[r * 8 + 6] = 45;
+            right_person.distance_mm[r * 8 + 7] = 35;
+        }
+        let fg = right_person
+            .foreground_target()
+            .expect("expected right foreground cluster");
+        assert!((720.0..=820.0).contains(&fg.distance_mm));
+        assert!(fg.cx > 0.70, "expected right-biased centroid, got {}", fg.cx);
+        assert!(fg.cell_count >= 6);
     }
 }

@@ -248,10 +248,25 @@ pub struct PaddInputLease {
     error: Arc<RwLock<Option<String>>>,
     renew_task: Option<JoinHandle<()>>,
     started: Instant,
+    max_duration: Duration,
 }
 
 impl PaddInputLease {
     pub async fn acquire(dir: PathBuf, settings_path: PathBuf) -> Result<Self, RobotError> {
+        Self::acquire_with_max_duration(
+            dir,
+            settings_path,
+            Duration::from_secs(PADD_LEASE_MAX_ACTION_SECS),
+        )
+        .await
+    }
+
+    pub async fn acquire_with_max_duration(
+        dir: PathBuf,
+        settings_path: PathBuf,
+        max_duration: Duration,
+    ) -> Result<Self, RobotError> {
+        let max_duration = max_duration.max(Duration::from_secs(PADD_LEASE_MAX_ACTION_SECS));
         if !dir.exists() {
             fs::create_dir_all(&dir)
                 .map_err(|e| RobotError::Denied(format!("无法创建手柄输入租约目录: {e}")))?;
@@ -291,7 +306,7 @@ impl PaddInputLease {
                 if r_closed.load(Ordering::Relaxed) {
                     break;
                 }
-                if started.elapsed() >= Duration::from_secs(PADD_LEASE_MAX_ACTION_SECS) {
+                if started.elapsed() >= max_duration {
                     if let Ok(mut e) = r_error.write() {
                         *e = Some("AI 动作输入租约超时".into());
                     }
@@ -330,6 +345,7 @@ impl PaddInputLease {
             error,
             renew_task: Some(renew_task),
             started,
+            max_duration,
         };
 
         // Wait up to 1.2s for padd to ACK the lease expiry
@@ -368,7 +384,7 @@ impl PaddInputLease {
         if self.closed.load(Ordering::Relaxed) {
             return Err(RobotError::Denied("AI 动作输入租约已关闭".into()));
         }
-        if self.started.elapsed() >= Duration::from_secs(PADD_LEASE_MAX_ACTION_SECS) {
+        if self.started.elapsed() >= self.max_duration {
             return Err(RobotError::Denied("AI 动作输入租约超时".into()));
         }
         let cancel_path = self.dir.join(format!("{}.cancel", self.token));
@@ -886,12 +902,12 @@ impl RobotCatalog {
 
         tools.push(make_tool(
             "walk_short",
-            "使用现有 Walk 模型短距离行走、后退、侧移或原地转向，最多 3 秒，结束后自动停步。往前走 vx>0（常用 0.15~0.25），后退 vx<0，原地左转 vyaw>0（常用 0.8~1.2）、右转 vyaw<0 且 vx=vy=0。",
+            "使用现有 Walk 模型短距离行走、后退、侧移或原地转向，最多 5.5 秒，结束后自动停步。实机最大转向角速度约 1.0 rad/s：原地右转 90° 请给 vx=0, vy=0, vyaw=-1.0, seconds=2.3；原地左转 90° 给 vx=0, vy=0, vyaw=1.0, seconds=2.3；向后转 180° 给 vyaw=1.0, seconds=4.2；往前走两步给 vx=0.22, vy=0, vyaw=0, seconds=1.8；后退给 vx=-0.18, seconds=1.6。",
             json!({
                 "vx": {"type": "number", "minimum": -0.3, "maximum": 0.3, "description": "前后速度 m/s，正向前负向后"},
                 "vy": {"type": "number", "minimum": -0.2, "maximum": 0.2, "description": "左右侧移速度 m/s，正向左负向右"},
-                "vyaw": {"type": "number", "minimum": -1.5, "maximum": 1.5, "description": "转向角速度 rad/s，正左转负右转"},
-                "seconds": {"type": "number", "minimum": 0.1, "maximum": 3.0, "description": "持续秒数"}
+                "vyaw": {"type": "number", "minimum": -1.5, "maximum": 1.5, "description": "转向角速度 rad/s，正左转负右转（实机常用 ±1.0）"},
+                "seconds": {"type": "number", "minimum": 0.1, "maximum": 5.5, "description": "持续秒数（原地转 90° 建议 2.3s，向后转 180° 建议 4.2s）"}
             }),
             vec!["vx", "vy", "vyaw", "seconds"],
         ));
@@ -973,14 +989,21 @@ impl RobotCatalog {
 
         tools.push(make_tool(
             "come_to_me",
-            "视觉寻人并走到用户身边：开启摄像头寻找人脸，转向对准后迈步走过去，并由头顶激光 ToF 测距在安全距离（约 42cm）自动停步打招呼。当用户说“小鸭过来”“过来找我”“走到我身边来”“来我这儿”时调用。",
+            "视觉寻人并走到用户身边（一次性到达即停）：开启摄像头寻找人脸，转向对准后迈步走过去，并由头顶激光 ToF 测距在安全距离（约 42cm）自动停步打招呼。当用户说“小鸭过来”“过来找我”“走到我身边来”“来我这儿”时调用。",
+            json!({}),
+            vec![],
+        ));
+
+        tools.push(make_tool(
+            "follow_me",
+            "持续跟随模式：结合端侧人体背影检测（YOLOX-Nano）与头顶 8×8 激光 ToF 测距，小鸭保持约 50cm 安全距离持续跟着用户走（用户停步时原地等待不退出，用户转身往前走或拉开距离后立刻自动跟上），直到用户说“停下 / 别跟了”退出。当用户说“跟着我”“跟我走”“跟着我走”“陪我走”“陪我散步”“开启跟随”时调用。",
             json!({}),
             vec![],
         ));
 
         tools.push(make_tool(
             "stop_tracking",
-            "停止当前正在进行的眼神追踪或过来找我任务，立刻停步并回正头部。当用户说“别看了”“关闭追踪”“退出眼神追踪”“不用过来了”时调用。",
+            "停止当前正在进行的眼神追踪、过来找我或持续跟随任务，立刻停步并回正头部。当用户说“别看了”“别跟了”“停止跟随”“关闭追踪”“退出追踪”“不用过来了”时调用。",
             json!({}),
             vec![],
         ));
@@ -1477,12 +1500,21 @@ impl RobotActionGate {
     }
 
     pub(crate) async fn acquire_lease_if_enabled(&self) -> Result<Option<PaddInputLease>, RobotError> {
+        self.acquire_lease_for(Duration::from_secs(PADD_LEASE_MAX_ACTION_SECS))
+            .await
+    }
+
+    pub(crate) async fn acquire_lease_for(
+        &self,
+        max_duration: Duration,
+    ) -> Result<Option<PaddInputLease>, RobotError> {
         if !self.config.padd_lease_enabled {
             return Ok(None);
         }
-        let lease = PaddInputLease::acquire(
+        let lease = PaddInputLease::acquire_with_max_duration(
             PathBuf::from(&self.config.padd_input_dir),
             PathBuf::from(&self.config.padd_settings_path),
+            max_duration,
         )
         .await?;
         Ok(Some(lease))
@@ -2038,7 +2070,7 @@ impl RobotActionGate {
                     let vx = check_num(args, "vx", -0.3, 0.3)?;
                     let vy = check_num(args, "vy", -0.2, 0.2)?;
                     let vyaw = check_num(args, "vyaw", -1.5, 1.5)?;
-                    let seconds = check_num(args, "seconds", 0.1, 3.0)?;
+                    let seconds = check_num(args, "seconds", 0.1, 5.5)?;
                     let until = Instant::now() + Duration::from_secs_f64(seconds);
                     let mut walk_err: Option<RobotError> = None;
                     while Instant::now() < until {
@@ -2741,6 +2773,232 @@ pub fn match_instant_relax_phrase(transcript: &str) -> bool {
     INSTANT_RELAX.iter().any(|p| cleaned.contains(p))
 }
 
+fn strip_voice_punct(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '。' | '，' | '！' | '？' | '、' | '…' | '～' | '~' | '.' | ',' | '!' | '?' | ';' | '；' | ':' | '：'
+                )
+        })
+        .to_owned()
+}
+
+/// 0ms filter for pure wake-words / punctuation / single filler syllables (e.g. `"小鸭"`, `"。"`).
+/// Prevents wasting 2–4s in the LLM router (which would otherwise block and swallow the real
+/// command spoken immediately after saying `"小鸭"`!).
+pub fn is_wake_or_noise_only(transcript: &str) -> bool {
+    let cleaned = strip_voice_punct(transcript);
+    if cleaned.is_empty() {
+        return true;
+    }
+    matches!(
+        cleaned.as_str(),
+        "小鸭"
+            | "小鸭子"
+            | "小鸭小鸭"
+            | "鸭子"
+            | "鸭鸭"
+            | "嗨小鸭"
+            | "你好小鸭"
+            | "喂"
+            | "嗯"
+            | "啊"
+            | "哦"
+            | "呃"
+            | "哎"
+            | "额"
+            | "呀"
+            | "嘿"
+            | "哈"
+    )
+}
+
+/// 0ms local fast-path for crisp, unambiguous single-step robot commands so high-frequency controls
+/// (turning, walking, sit/stand, follow_me, come_to_me, eye_track, enable, popular skills) execute
+/// in ~0.4s after ASR instead of waiting 2.5–4.0s for the cloud LLM router.
+/// Multi-step combos (`然后`/`接着`/`再`) and questions (`吗`/`怎么`/`能不能`) intentionally return
+/// `None` so they continue through the full LLM Function Calling router.
+pub fn match_fast_robot_command(
+    transcript: &str,
+    tracking_active: bool,
+    allow_voice_enable: bool,
+) -> Option<(String, Value)> {
+    let cleaned = strip_voice_punct(transcript);
+    if cleaned.is_empty() || cleaned.chars().count() > 14 {
+        return None;
+    }
+    // Preserve multi-step combos and questions/discussions for the LLM router.
+    const MULTI_OR_QUESTION: &[&str] = &[
+        "然后", "接着", "之后", "完后", "完再", "并且", "还有", "同时", "先", "吗", "呢", "怎么",
+        "为什么", "能不能", "可以吗", "有没有", "还没", "没有", "是否", "是不是", "什么", "哪个",
+    ];
+    if MULTI_OR_QUESTION.iter().any(|m| cleaned.contains(m)) {
+        return None;
+    }
+
+    // Exact match before stripping particles so Shen Teng's iconic "你过来啊" isn't confused with "过来".
+    let direct_no_wake = cleaned
+        .trim_start_matches("小鸭小鸭")
+        .trim_start_matches("小鸭子")
+        .trim_start_matches("小鸭")
+        .trim_start_matches("鸭子");
+    let direct_no_wake = strip_voice_punct(direct_no_wake);
+    if matches!(
+        direct_no_wake.as_str(),
+        "你过来啊" | "你过来呀" | "嘲讽" | "嘲讽一下" | "挑衅" | "挑衅一下" | "学沈腾"
+    ) {
+        return Some((
+            "perform_custom_action".into(),
+            json!({ "action": "taunt_come_here" }),
+        ));
+    }
+
+    // Strip optional wake words & polite prefixes.
+    let mut core = cleaned.as_str();
+    loop {
+        let before = core;
+        core = core.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '，' | ',' | '、' | '。' | '!' | '！')
+        });
+        for prefix in [
+            "小鸭子你好",
+            "小鸭你好",
+            "你好小鸭子",
+            "你好小鸭",
+            "你好",
+            "嗨",
+            "小鸭小鸭",
+            "小鸭子",
+            "小鸭",
+            "鸭子",
+            "请你",
+            "请",
+            "帮我",
+            "给我",
+            "快点",
+            "赶紧",
+            "现在",
+            "马上",
+            "你",
+            "快",
+            "来",
+        ] {
+            if let Some(rest) = core.strip_prefix(prefix)
+                && !rest.is_empty()
+            {
+                core = rest;
+            }
+        }
+        if core == before {
+            break;
+        }
+    }
+    let core = strip_voice_punct(core);
+    let core = core
+        .trim_end_matches(['吧', '呀', '啊', '哦', '哈', '呗'])
+        .trim();
+    if core.is_empty() {
+        return None;
+    }
+
+    // Calibrated in-place turns & short walking (velstand max yaw ≈ 1.0 rad/s, action_scale=0.7).
+    match core {
+        "向右转" | "往右转" | "右转" | "向右转一下" | "往右转一下" | "右转一下"
+        | "向右拐" | "往右拐" | "右拐" | "向右转弯" | "右转弯" => Some((
+            "walk_short".into(),
+            json!({ "vx": 0.0, "vy": 0.0, "vyaw": -1.0, "seconds": 2.3 }),
+        )),
+        "向左转" | "往左转" | "左转" | "向左转一下" | "往左转一下" | "左转一下"
+        | "向左拐" | "往左拐" | "左拐" | "向左转弯" | "左转弯" => Some((
+            "walk_short".into(),
+            json!({ "vx": 0.0, "vy": 0.0, "vyaw": 1.0, "seconds": 2.3 }),
+        )),
+        "向后转" | "往后转" | "转身" | "转个身" | "转过去" | "掉头" => Some((
+            "walk_short".into(),
+            json!({ "vx": 0.0, "vy": 0.0, "vyaw": 1.0, "seconds": 4.2 }),
+        )),
+        "转一圈" | "转个圈" | "原地转圈" | "转圈" | "转圈圈" => Some((
+            "walk_short".into(),
+            json!({ "vx": 0.0, "vy": 0.0, "vyaw": 1.0, "seconds": 4.8 }),
+        )),
+        "往前走" | "向前走" | "前进" | "往前走两步" | "向前走两步" | "走两步" | "走几步"
+        | "往前走一下" | "向前走一下" | "往前" | "向前" => Some((
+            "walk_short".into(),
+            json!({ "vx": 0.22, "vy": 0.0, "vyaw": 0.0, "seconds": 1.8 }),
+        )),
+        "往后退" | "向后退" | "后退" | "倒退" | "退后" | "往后退两步" | "向后退两步"
+        | "退两步" => Some((
+            "walk_short".into(),
+            json!({ "vx": -0.18, "vy": 0.0, "vyaw": 0.0, "seconds": 1.6 }),
+        )),
+        "往左移" | "向左移" | "左移" | "向左平移" | "往左平移" => Some((
+            "walk_short".into(),
+            json!({ "vx": 0.0, "vy": 0.16, "vyaw": 0.0, "seconds": 1.5 }),
+        )),
+        "往右移" | "向右移" | "右移" | "向右平移" | "往右平移" => Some((
+            "walk_short".into(),
+            json!({ "vx": 0.0, "vy": -0.16, "vyaw": 0.0, "seconds": 1.5 }),
+        )),
+        "停下" | "停下来" | "停" | "停止" | "别动" | "别动了" | "站住" | "不要动" => {
+            if tracking_active {
+                Some(("stop_tracking".into(), json!({})))
+            } else {
+                Some(("stop_moving".into(), json!({})))
+            }
+        }
+        "坐下" | "坐下来" | "蹲下" | "坐好" => Some(("sit_down".into(), json!({}))),
+        "站起来" | "起立" | "起身" | "站好" | "站起身" => Some(("stand_up".into(), json!({}))),
+        "跟着我" | "跟我走" | "跟着我走" | "陪我走" | "陪我散步" | "开启跟随" | "开始跟随"
+        | "跟随模式" | "跟紧我" | "跟我来" | "跟着我散步" => {
+            Some(("follow_me".into(), json!({})))
+        }
+        "过来" | "过来找我" | "走到我身边" | "走到我身边来" | "来我这" | "来我这儿"
+        | "走过来" | "过来一下" | "到我身边来" | "到我这来" | "到我这儿来" => {
+            Some(("come_to_me".into(), json!({})))
+        }
+        "看着我" | "盯着我" | "盯着我看" | "开启眼神追踪" | "眼神追踪" | "盯人模式"
+        | "看我" => Some(("start_eye_tracking".into(), json!({}))),
+        "别跟了" | "不要跟了" | "停止跟随" | "退出跟随" | "关闭跟随" | "不用跟了"
+        | "别跟着我" | "别看了" | "不要看了" | "关闭追踪" | "退出追踪" | "停止追踪"
+        | "不用过来了" | "别过来了" => Some(("stop_tracking".into(), json!({}))),
+        "使能" | "开启使能" | "开机" | "启动" | "上力" | "回home" | "回 home" | "回HOME"
+        | "回 HOME" | "站稳准备" | "开始干活" | "上班"
+            if allow_voice_enable && match_voice_enable_phrase(transcript) =>
+        {
+            Some(("enable_robot".into(), json!({})))
+        }
+        "点头" | "点点头" | "点个头" => {
+            Some(("express_emotion".into(), json!({ "emotion": "yes" })))
+        }
+        "摇头" | "摇摇头" | "摇个头" => {
+            Some(("express_emotion".into(), json!({ "emotion": "no" })))
+        }
+        "大笑" | "笑一个" => Some(("express_emotion".into(), json!({ "emotion": "laugh" }))),
+        "翻滚" | "翻个滚" | "打滚" | "前滚翻" => {
+            Some(("perform_skill".into(), json!({ "skill": "roulade" })))
+        }
+        "左脚踢" | "踢左脚" => Some(("perform_skill".into(), json!({ "skill": "kick_left" }))),
+        "右脚踢" | "踢右脚" => Some(("perform_skill".into(), json!({ "skill": "kick_right" }))),
+        "装死" => Some(("perform_skill".into(), json!({ "skill": "play_dead" }))),
+        "鞠躬" | "鞠躬欢迎" | "欢迎客人" => Some((
+            "perform_custom_action".into(),
+            json!({ "action": "bow_welcome" }),
+        )),
+        "左右张望" | "东张西望" => Some((
+            "perform_custom_action".into(),
+            json!({ "action": "look_around" }),
+        )),
+        "害羞" | "害羞一下" => Some(("perform_custom_action".into(), json!({ "action": "shy" }))),
+        "跳舞" | "跳个舞" | "扭屁股" | "跳舞扭屁股" => Some((
+            "perform_custom_action".into(),
+            json!({ "action": "dance_wiggle" }),
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3408,5 +3666,59 @@ mod tests {
             });
             assert!(has_chin_flick, "taunt_come_here should flick chin up & back to beckon");
         }
+    }
+
+    #[test]
+    fn test_wake_filter_and_fast_robot_command_routing() {
+        assert!(is_wake_or_noise_only("小鸭"));
+        assert!(is_wake_or_noise_only("小鸭。"));
+        assert!(is_wake_or_noise_only("。"));
+        assert!(is_wake_or_noise_only("嗯！"));
+        assert!(!is_wake_or_noise_only("向右转"));
+
+        let (t, a) = match_fast_robot_command("小鸭，向右转", false, true).unwrap();
+        assert_eq!(t, "walk_short");
+        assert_eq!(a["vyaw"], -1.0);
+        assert_eq!(a["seconds"], 2.3);
+
+        let (t, a) = match_fast_robot_command("向左转一下", false, true).unwrap();
+        assert_eq!(t, "walk_short");
+        assert_eq!(a["vyaw"], 1.0);
+        assert_eq!(a["seconds"], 2.3);
+
+        let (t, a) = match_fast_robot_command("向后转", false, true).unwrap();
+        assert_eq!(t, "walk_short");
+        assert_eq!(a["seconds"], 4.2);
+
+        let (t, _) = match_fast_robot_command("小鸭，跟着我走", false, true).unwrap();
+        assert_eq!(t, "follow_me");
+        let (t, _) = match_fast_robot_command("你好，小鸭子跟着我走", false, true).unwrap();
+        assert_eq!(t, "follow_me");
+        let (t, _) = match_fast_robot_command("小鸭子你好，跟着我走。", false, true).unwrap();
+        assert_eq!(t, "follow_me");
+
+        let (t, _) = match_fast_robot_command("过来找我", false, true).unwrap();
+        assert_eq!(t, "come_to_me");
+
+        // Shen Teng's iconic "你过来啊" must map to taunt_come_here, NOT come_to_me!
+        let (t, a) = match_fast_robot_command("你过来啊", false, true).unwrap();
+        assert_eq!(t, "perform_custom_action");
+        assert_eq!(a["action"], "taunt_come_here");
+
+        // "停下" adapts to whether tracking is currently active.
+        assert_eq!(
+            match_fast_robot_command("停下", true, true).unwrap().0,
+            "stop_tracking"
+        );
+        assert_eq!(
+            match_fast_robot_command("停下", false, true).unwrap().0,
+            "stop_moving"
+        );
+
+        // Multi-step combos and questions must fall through to the LLM router!
+        assert!(match_fast_robot_command("先坐下然后向右转", false, true).is_none());
+        assert!(match_fast_robot_command("站起来，然后大笑", false, true).is_none());
+        assert!(match_fast_robot_command("你能向右转吗", false, true).is_none());
+        assert!(match_fast_robot_command("它现在还没有使能", false, true).is_none());
     }
 }

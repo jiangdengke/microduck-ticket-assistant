@@ -7,7 +7,7 @@
 
 直接运行在 Microduck 鸭子本机（Radxa ZERO 3W / Debian ARM64）上的 **Rust 原生单二进制**语音 + 视觉机票识别助手，与官方固件栈（`robotd` / `mediad` / `padd` / `tofd`）保持统一，开机自启、零 `.venv`、脱离电脑即可工作：
 
-- **HAT 麦克风 + 本地 Silero ONNX 神经网络人声检测**：通过 ALSA（`plughw:aic3104`）采集板载右声道（`Mic3R`）16kHz 音频流，自动启用 `aic3104` 硬件高通滤波（`ADC HPF`）消除直流漂移；通过 `ort`（`load-dynamic`）复用板载已预装的 `libonnxruntime.so`（与官方 `robotd` 方案一致，内嵌官方 `silero_vad.onnx`，缺失时自动回退自适应能量 VAD），精准过滤敲键盘、抖动纸张、碰桌等非人声杂音，并在捕获有效人声瞬间并行播放 95ms 轻柔提示音“叮”。
+- **HAT 麦克风 + 本地 Silero ONNX 神经网络人声检测**：通过 ALSA（`plughw:aic3104`）采集板载右声道（`Mic3R`）16kHz 音频流，自动启用 `aic3104` 硬件高通滤波（`ADC HPF`）消除直流漂移；通过 `ort`（`load-dynamic`）复用板载已预装的 `libonnxruntime.so`（与官方 `robotd` 方案一致，内嵌官方 `silero_vad.onnx`，缺失时自动回退自适应能量 VAD），精准过滤敲键盘、抖动纸张、碰桌等非人声杂音。
 - **关键词语音门控（ASR）**：基于 `reqwest`（`rustls`）调用阿里云百炼 `qwen3-omni-flash` 流式 SSE 快速转写（~500–800ms），默认命中 `机票 / 登机牌 / 航班 / 登机口 / 查票 / 小鸭` 等关键词才触发拍照，闲聊与环境音静默忽略。
 - **不抢占相机的按需抓拍（`mediad`）**：通过 `tokio-tungstenite` 连接 `ws://127.0.0.1:8443` 申请临时唤醒租约、经 `/run/mediad/media.sock` 监测自动曝光稳定（上限 2.5s），再从 `http://127.0.0.1:8080/frame` 获取已旋转转正的高清 PNG，不抢占 `/dev/video0`，不破坏官方控制台，平时自动休眠降温。
 - **并行提示 + 阿里云百炼 Agent / 视觉识别**：命中关键词瞬间同时播放启动时已预热缓存的提示音（0ms 延迟）与唤醒相机抓拍，零额外等待；自动路由至 **百炼智能体应用 API**（填 `DASHSCOPE_API_KEY` + `ALIYUN_AGENT_APP_ID`）或 **百炼 `qwen3-vl-plus` 视觉模型**（仅填 `DASHSCOPE_API_KEY`），识别机票后以「尊敬的 XX 旅客您好」播报航班号、航站楼、登机口与规范中文登机时间（默认隐藏行程起降地与座位号保护隐私）。
@@ -124,7 +124,7 @@ microduck-ticket-assistant/
 │   ├── main.rs                       # CLI 入口（run / scan / speak / test-mic / test-camera）
 │   ├── config.rs                     # 配置模型（.env + JSON + 环境变量覆盖，与旧版 100% 兼容）
 │   ├── lounge.rs                     # V17 休息室测距查表与步行时间估算（内嵌 JSON + 外部 JSON / XLSX）
-│   ├── pipeline.rs                   # tokio 核心编排（VAD -> 叮/ASR -> 机票识别 / 大模型动作路由 -> TTS）
+│   ├── pipeline.rs                   # tokio 核心编排（VAD -> ASR -> 机票识别 / 大模型动作路由 -> TTS）
 │   ├── robot/
 │   │   ├── mod.rs                    # robotd Unix Socket RPC + padd 输入/嘴巴租约 + ActionGate + 连招编排 + 对口型
 │   │   ├── choreography.rs           # 自定义平滑关键帧编排动作（鞠躬欢迎 / 左右张望 / 害羞 / 跳舞扭屁股 / 嘲讽·你过来啊）
@@ -249,9 +249,9 @@ ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 | `audio.vad_backend` | `"auto"` | `"auto"` 优先动态加载板载 `libonnxruntime.so` 运行 Silero VAD，缺失时回退 `"energy"` |
 | `audio.vad_model_path` | `""` | 留空使用二进制内嵌的 `silero_vad.onnx`；也可指定外部模型文件路径 |
 | `audio.vad_speech_prob_start` | `0.60` | Silero 起录人声概率阈值（真实人声约 0.98，敲键盘/纸张约 0.01） |
-| `audio.vad_silence_ms` | `600` | 说完停顿多少毫秒结束收音 |
+| `audio.vad_silence_ms` | `750` | 说完停顿多少毫秒结束收音（兼顾「小鸭，向右转」自然停顿不断句） |
 | `audio.mic_pga_volume` | `74` | `aic3104` 硬件麦克风增益（0–119，74 约 +37 dB） |
-| `voice_ack_cue_enabled` | `true` | 捕获人声送转写时是否轻响 95ms “叮”提示音 |
+| `voice_ack_cue_enabled` | `false` | 捕获人声送转写时是否轻响 95ms “叮”提示音（默认关闭，按需开启） |
 | `voice_ack_cue_volume` | `0.12` | 提示音音量（建议 `0.05`–`0.30`） |
 | `camera.ae_settle_limit_s` | `2.5` | 相机冷启动曝光稳定等待上限（秒） |
 | `asr.keyword_required` | `true` | 是否启用关键词门控（`false` 时任意人声直接触发拍照） |
@@ -300,3 +300,4 @@ cargo test --test pipeline_integration test_live_edge_tts_and_symphonia_decode -
 仓库内嵌的第三方 ONNX 模型权重保留其上游宽松协议（均与 GPL-3.0 兼容）：
 - `assets/silero_vad.onnx`：[Silero VAD](https://github.com/snakers4/silero-vad)（MIT License）
 - `assets/face_detection_yunet_2023mar.onnx`：[OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo)（MIT License）
+- `assets/yolox_nano.onnx`：[Megvii YOLOX-Nano](https://github.com/Megvii-BaseDetection/YOLOX)（Apache License 2.0）

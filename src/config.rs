@@ -165,7 +165,7 @@ impl Default for AudioConfig {
             vad_noise_multiplier: 1.65,
             vad_sustain_ratio: 0.72,
             vad_start_frames: 2,
-            vad_silence_ms: 600,
+            vad_silence_ms: 750,
             vad_min_speech_ms: 220,
             vad_max_speech_ms: 6000,
             vad_preroll_ms: 500,
@@ -381,6 +381,10 @@ pub struct RobotConfig {
     pub come_stop_tof_mm: f64,
     pub come_slow_tof_mm: f64,
     pub come_stop_face_h: f32,
+    pub follow_me_max_s: f64,
+    pub follow_hold_tof_mm: f64,
+    pub follow_resume_tof_mm: f64,
+    pub follow_person_threshold: f32,
 }
 
 impl Default for RobotConfig {
@@ -418,6 +422,10 @@ impl Default for RobotConfig {
             come_stop_tof_mm: 420.0,
             come_slow_tof_mm: 650.0,
             come_stop_face_h: 0.38,
+            follow_me_max_s: 180.0,
+            follow_hold_tof_mm: 500.0,
+            follow_resume_tof_mm: 660.0,
+            follow_person_threshold: 0.32,
         }
     }
 }
@@ -473,7 +481,7 @@ impl Default for AppConfig {
             trigger_cooldown_s: 2.0,
             announce_before_scan: true,
             scanning_prompt_text: "收到，正在识别机票信息，请稍候。".into(),
-            voice_ack_cue_enabled: true,
+            voice_ack_cue_enabled: false,
             voice_ack_cue_volume: 0.12,
             save_artifacts_dir: String::new(),
         }
@@ -683,6 +691,11 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
     cfg.robot.eye_track_max_s = env.f64("ROBOT_EYE_TRACK_MAX_S", cfg.robot.eye_track_max_s);
     cfg.robot.come_to_me_max_s = env.f64("ROBOT_COME_TO_ME_MAX_S", cfg.robot.come_to_me_max_s);
     cfg.robot.come_stop_tof_mm = env.f64("ROBOT_COME_STOP_TOF_MM", cfg.robot.come_stop_tof_mm);
+    cfg.robot.follow_me_max_s = env.f64("ROBOT_FOLLOW_ME_MAX_S", cfg.robot.follow_me_max_s);
+    cfg.robot.follow_hold_tof_mm =
+        env.f64("ROBOT_FOLLOW_HOLD_TOF_MM", cfg.robot.follow_hold_tof_mm);
+    cfg.robot.follow_resume_tof_mm =
+        env.f64("ROBOT_FOLLOW_RESUME_TOF_MM", cfg.robot.follow_resume_tof_mm);
 
     cfg.server.enabled = env.bool("HTTP_SERVER_ENABLED", cfg.server.enabled);
     cfg.server.host = env.string("HTTP_SERVER_HOST", cfg.server.host.clone());
@@ -761,5 +774,6 @@ mod tests {
         assert_eq!(cfg.lounge.current_lounge, "V17");
         assert_eq!(cfg.server.port, 8095);
         assert_eq!(cfg.agent.vl_model, "qwen3-vl-plus");
+        assert!(!cfg.voice_ack_cue_enabled);
     }
 }

@@ -14,8 +14,11 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::hardware::{CameraProvider, TofProvider};
-use crate::vision::{FaceDetection, FaceDetector, YuNetFaceDetector, select_primary_face};
+use crate::hardware::{CameraProvider, TofProvider, TofTarget};
+use crate::vision::{
+    FaceDetection, FaceDetector, PersonDetection, PersonDetector, YoloxPersonDetector,
+    YuNetFaceDetector, select_primary_face, select_primary_person,
+};
 
 use super::{RobotActionGate, RobotError};
 
@@ -24,6 +27,7 @@ use super::{RobotActionGate, RobotError};
 pub enum TrackMode {
     EyeTrack,
     ComeToMe,
+    FollowMe,
 }
 
 impl TrackMode {
@@ -31,13 +35,15 @@ impl TrackMode {
         match self {
             Self::EyeTrack => "眼神追踪",
             Self::ComeToMe => "过来找我",
+            Self::FollowMe => "持续跟随",
         }
     }
 
     pub fn from_str_loose(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "eye" | "eye_track" | "eyetrack" | "gaze" | "look" => Some(Self::EyeTrack),
-            "come" | "come_to_me" | "cometome" | "approach" | "follow" => Some(Self::ComeToMe),
+            "come" | "come_to_me" | "cometome" | "approach" => Some(Self::ComeToMe),
+            "follow" | "follow_me" | "followme" => Some(Self::FollowMe),
             _ => None,
         }
     }
@@ -59,11 +65,14 @@ pub struct TrackerStatus {
     pub active: bool,
     pub mode: Option<TrackMode>,
     pub phase: String,
+    pub source: String,
     pub fps: f64,
     pub frames_processed: u64,
     pub face: Option<FaceDetection>,
+    pub person: Option<PersonDetection>,
     pub tof_front_mm: Option<f64>,
     pub tof_upper_mm: Option<f64>,
+    pub tof_target: Option<TofTarget>,
     pub head_yaw: f64,
     pub head_pitch: f64,
     pub head_roll: f64,
@@ -77,12 +86,15 @@ pub struct TrackerStatus {
 pub type OnTrackComplete = Arc<dyn Fn(TrackMode, TrackOutcome) + Send + Sync>;
 
 type DetectorFactory = Arc<dyn Fn(f32) -> Result<Box<dyn FaceDetector>, String> + Send + Sync>;
+type PersonDetectorFactory =
+    Arc<dyn Fn(f32) -> Result<Box<dyn PersonDetector>, String> + Send + Sync>;
 
 pub struct VisualTracker {
     gate: Arc<RobotActionGate>,
     camera: Arc<dyn CameraProvider>,
     tof: Arc<dyn TofProvider>,
     detector_factory: DetectorFactory,
+    person_detector_factory: PersonDetectorFactory,
     status: Arc<RwLock<TrackerStatus>>,
     cancel_flag: Arc<AtomicBool>,
     active_flag: Arc<AtomicBool>,
@@ -95,10 +107,14 @@ impl VisualTracker {
         camera: Arc<dyn CameraProvider>,
         tof: Arc<dyn TofProvider>,
     ) -> Arc<Self> {
-        let factory: DetectorFactory = Arc::new(|threshold| {
+        let face_factory: DetectorFactory = Arc::new(|threshold| {
             YuNetFaceDetector::load(threshold, 0.35).map(|d| Box::new(d) as Box<dyn FaceDetector>)
         });
-        Self::with_detector_factory(gate, camera, tof, factory)
+        let person_factory: PersonDetectorFactory = Arc::new(|threshold| {
+            YoloxPersonDetector::load(threshold, 0.45)
+                .map(|d| Box::new(d) as Box<dyn PersonDetector>)
+        });
+        Self::with_detector_factories(gate, camera, tof, face_factory, person_factory)
     }
 
     pub fn with_detector_factory(
@@ -107,11 +123,26 @@ impl VisualTracker {
         tof: Arc<dyn TofProvider>,
         detector_factory: DetectorFactory,
     ) -> Arc<Self> {
+        let person_factory: PersonDetectorFactory = Arc::new(|threshold| {
+            YoloxPersonDetector::load(threshold, 0.45)
+                .map(|d| Box::new(d) as Box<dyn PersonDetector>)
+        });
+        Self::with_detector_factories(gate, camera, tof, detector_factory, person_factory)
+    }
+
+    pub fn with_detector_factories(
+        gate: Arc<RobotActionGate>,
+        camera: Arc<dyn CameraProvider>,
+        tof: Arc<dyn TofProvider>,
+        detector_factory: DetectorFactory,
+        person_detector_factory: PersonDetectorFactory,
+    ) -> Arc<Self> {
         Arc::new(Self {
             gate,
             camera,
             tof,
             detector_factory,
+            person_detector_factory,
             status: Arc::new(RwLock::new(TrackerStatus {
                 phase: "idle".into(),
                 ..Default::default()
@@ -131,6 +162,7 @@ impl VisualTracker {
         if let Some(snap) = self.tof.latest() {
             st.tof_front_mm = snap.front_distance_mm();
             st.tof_upper_mm = snap.upper_center_distance_mm();
+            st.tof_target = snap.foreground_target();
         }
         st
     }
@@ -170,34 +202,64 @@ impl VisualTracker {
             let _ = self.gate.refresh_catalog().await;
         }
 
-        // Load YuNet detector synchronously in blocking pool so model errors surface immediately.
-        let threshold = self.gate.config().track_face_threshold;
-        let factory = Arc::clone(&self.detector_factory);
-        let detector = tokio::task::spawn_blocking(move || factory(threshold))
-            .await
-            .map_err(|e| RobotError::Denied(format!("人脸检测器加载任务失败: {e}")))?
-            .map_err(|e| RobotError::Denied(format!("本地人脸检测器未就绪：{e}")))?;
+        // Load only the ONNX detector required by this mode in the blocking pool so errors surface immediately.
+        let handle = if mode == TrackMode::FollowMe {
+            let threshold = self.gate.config().follow_person_threshold;
+            let factory = Arc::clone(&self.person_detector_factory);
+            let detector = tokio::task::spawn_blocking(move || factory(threshold))
+                .await
+                .map_err(|e| RobotError::Denied(format!("人体检测器加载任务失败: {e}")))?
+                .map_err(|e| RobotError::Denied(format!("本地人体检测器未就绪：{e}")))?;
 
-        self.cancel_flag.store(false, Ordering::SeqCst);
-        self.active_flag.store(true, Ordering::SeqCst);
-        {
-            let mut w = self.status.write().unwrap();
-            *w = TrackerStatus {
-                active: true,
-                mode: Some(mode),
-                phase: "starting".into(),
-                ..Default::default()
-            };
-        }
-
-        let tracker = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            let outcome = tracker.run_loop(mode, detector).await;
-            tracker.active_flag.store(false, Ordering::SeqCst);
-            if let Some(cb) = on_complete {
-                cb(mode, outcome);
+            self.cancel_flag.store(false, Ordering::SeqCst);
+            self.active_flag.store(true, Ordering::SeqCst);
+            {
+                let mut w = self.status.write().unwrap();
+                *w = TrackerStatus {
+                    active: true,
+                    mode: Some(mode),
+                    phase: "starting".into(),
+                    ..Default::default()
+                };
             }
-        });
+
+            let tracker = Arc::clone(self);
+            tokio::spawn(async move {
+                let outcome = tracker.run_follow_loop(detector).await;
+                tracker.active_flag.store(false, Ordering::SeqCst);
+                if let Some(cb) = on_complete {
+                    cb(mode, outcome);
+                }
+            })
+        } else {
+            let threshold = self.gate.config().track_face_threshold;
+            let factory = Arc::clone(&self.detector_factory);
+            let detector = tokio::task::spawn_blocking(move || factory(threshold))
+                .await
+                .map_err(|e| RobotError::Denied(format!("人脸检测器加载任务失败: {e}")))?
+                .map_err(|e| RobotError::Denied(format!("本地人脸检测器未就绪：{e}")))?;
+
+            self.cancel_flag.store(false, Ordering::SeqCst);
+            self.active_flag.store(true, Ordering::SeqCst);
+            {
+                let mut w = self.status.write().unwrap();
+                *w = TrackerStatus {
+                    active: true,
+                    mode: Some(mode),
+                    phase: "starting".into(),
+                    ..Default::default()
+                };
+            }
+
+            let tracker = Arc::clone(self);
+            tokio::spawn(async move {
+                let outcome = tracker.run_loop(mode, detector).await;
+                tracker.active_flag.store(false, Ordering::SeqCst);
+                if let Some(cb) = on_complete {
+                    cb(mode, outcome);
+                }
+            })
+        };
         *self.task.lock().await = Some(handle);
         Ok(self.status())
     }
@@ -209,7 +271,18 @@ impl VisualTracker {
         };
         self.gate.clear_cancel();
 
-        let mut lease = match self.gate.acquire_lease_if_enabled().await {
+        let cfg = self.gate.config().clone();
+        let max_dur = Duration::from_secs_f64(match mode {
+            TrackMode::EyeTrack => cfg.eye_track_max_s.max(5.0),
+            TrackMode::ComeToMe => cfg.come_to_me_max_s.max(3.0),
+            TrackMode::FollowMe => cfg.follow_me_max_s.max(10.0),
+        });
+
+        let mut lease = match self
+            .gate
+            .acquire_lease_for(max_dur + Duration::from_secs(10))
+            .await
+        {
             Ok(l) => l,
             Err(e) => {
                 self.finish_status("idle", &e.to_string());
@@ -241,11 +314,6 @@ impl VisualTracker {
             }
         };
 
-        let cfg = self.gate.config().clone();
-        let max_dur = Duration::from_secs_f64(match mode {
-            TrackMode::EyeTrack => cfg.eye_track_max_s.max(5.0),
-            TrackMode::ComeToMe => cfg.come_to_me_max_s.max(3.0),
-        });
         let started = Instant::now();
         let mut head_yaw = 0.0_f64;
         let mut head_pitch = if mode == TrackMode::ComeToMe { -0.35 } else { -0.20 };
@@ -448,6 +516,9 @@ impl VisualTracker {
                         let _ = self.send_head(head_yaw, head_pitch, head_roll).await;
                         let _ = self.send_move(cmd_vx, cmd_vyaw).await;
                     }
+                    TrackMode::FollowMe => {
+                        phase = "idle";
+                    }
                 }
             } else {
                 // No face in current frame.
@@ -507,6 +578,9 @@ impl VisualTracker {
                             let _ = self.send_head(head_yaw, head_pitch, head_roll).await;
                             let _ = self.send_move(cmd_vx, cmd_vyaw).await;
                         }
+                    }
+                    TrackMode::FollowMe => {
+                        phase = "idle";
                     }
                 }
             }
@@ -570,6 +644,408 @@ impl VisualTracker {
         outcome
     }
 
+    /// Continuous person-following loop (`TrackMode::FollowMe`):
+    /// - Uses YOLOX-Nano person detection (works on backs, sides, legs, and front views).
+    /// - Fuses 15 Hz 8×8 VL53L5CX laser ToF foreground clustering for close-range leg tracking
+    ///   and smooth safety braking.
+    /// - NEVER exits when reaching the user: pauses in `following_hold` around ~50cm and
+    ///   immediately resumes walking when the user steps away (`>= follow_resume_tof_mm`).
+    async fn run_follow_loop(&self, detector: Box<dyn PersonDetector>) -> TrackOutcome {
+        let Ok(_action_guard) = self.gate.action_lock().try_lock() else {
+            self.finish_status("idle", "已有动作正在执行中");
+            return TrackOutcome::Failed("已有动作正在执行中".into());
+        };
+        self.gate.clear_cancel();
+
+        let cfg = self.gate.config().clone();
+        let max_dur = Duration::from_secs_f64(cfg.follow_me_max_s.max(10.0));
+        let hold_mm = cfg.follow_hold_tof_mm.clamp(360.0, 900.0);
+        let resume_mm = cfg.follow_resume_tof_mm.max(hold_mm + 120.0);
+
+        let mut lease = match self
+            .gate
+            .acquire_lease_for(max_dur + Duration::from_secs(10))
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                self.finish_status("idle", &e.to_string());
+                return TrackOutcome::Failed(e.to_string());
+            }
+        };
+
+        if let Err(e) = self.gate.ensure_standing_if_seated(&lease).await {
+            if let Some(l) = lease.as_mut() {
+                l.release().await;
+            }
+            self.finish_status("idle", &e.to_string());
+            return TrackOutcome::Failed(e.to_string());
+        }
+
+        let mut frame_source = match self.camera.acquire_raw_stream().await {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(l) = lease.as_mut() {
+                    l.release().await;
+                }
+                let msg = format!("唤醒摄像头失败：{e}");
+                warn!("{msg}");
+                self.finish_status("idle", &msg);
+                return TrackOutcome::Failed(msg);
+            }
+        };
+
+        let started = Instant::now();
+
+        // 10 Hz velocity keepalive heartbeat so robotd's 500ms deadman NEVER trips between
+        // 320ms YOLOX frames (prevents mid-stride velocity zeroing / in-place shuffling!).
+        let hb_cmd = Arc::new(std::sync::Mutex::new((0.0_f64, 0.0_f64)));
+        let hb_stop = Arc::new(AtomicBool::new(false));
+        let hb_task = {
+            let rpc = Arc::clone(self.gate.rpc());
+            let cmd = Arc::clone(&hb_cmd);
+            let stop = Arc::clone(&hb_stop);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(100));
+                tick.tick().await;
+                while !stop.load(Ordering::Relaxed) {
+                    tick.tick().await;
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (vx, vyaw) = cmd.lock().map(|g| *g).unwrap_or((0.0, 0.0));
+                    let _ = rpc
+                        .call(
+                            "robot.move",
+                            json!({
+                                "vx": vx.clamp(-0.30, 0.38),
+                                "vy": 0.0,
+                                "vyaw": vyaw.clamp(-1.20, 1.20),
+                            }),
+                        )
+                        .await;
+                }
+            })
+        };
+
+        let mut head_yaw = 0.0_f64;
+        let mut head_pitch = -0.18_f64; // gentle upward gaze keeps full body & legs centered in portrait FOV
+        let mut head_roll = 0.0_f64;
+        let mut smoothed_center: Option<(f32, f32)> = None;
+        let mut last_seen_at: Option<Instant> = None;
+        let mut last_person_vision_at: Option<Instant> = None;
+        let mut last_seen_ex: f64 = 0.0;
+        let mut lost_since = Instant::now();
+        let mut holding_close = false;
+        let mut frames_processed: u64 = 0;
+        let mut fps_ema = 0.0_f64;
+
+        let detector_arc = Arc::new(std::sync::Mutex::new(detector));
+
+        info!(
+            "开始持续跟随模式 (FollowMe): 上限 {:.0}s, 停步距离 <= {:.0}mm, 续跟距离 >= {:.0}mm",
+            max_dur.as_secs_f64(),
+            hold_mm,
+            resume_mm
+        );
+
+        let mut outcome = TrackOutcome::Timeout;
+        let mut stop_reason = "达到持续跟随最长运行时间自动停止".to_owned();
+
+        let _ = self.send_head(head_yaw, head_pitch, head_roll).await;
+        // Let the head tilt up off the floor before the first ToF / camera decision.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+
+        while started.elapsed() < max_dur {
+            let tick_start = Instant::now();
+            if self.cancel_flag.load(Ordering::SeqCst) || self.gate.is_cancelled() {
+                outcome = TrackOutcome::Interrupted;
+                stop_reason = "已被语音或手动指令停止".into();
+                break;
+            }
+            if let Some(l) = &lease
+                && let Err(e) = l.ensure_current()
+            {
+                outcome = TrackOutcome::LeaseRevoked;
+                stop_reason = e.to_string();
+                break;
+            }
+
+            let raw = match frame_source.next_uyvy().await {
+                Ok(f) => f,
+                Err(e) => {
+                    debug!("FollowMe 读取原始帧失败（重试）: {e}");
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    continue;
+                }
+            };
+
+            let det_handle = Arc::clone(&detector_arc);
+            let persons_res = tokio::task::spawn_blocking(move || {
+                let mut guard = det_handle.lock().unwrap();
+                guard.detect_uyvy(&raw)
+            })
+            .await;
+            let persons = match persons_res {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    outcome = TrackOutcome::Failed(e.clone());
+                    stop_reason = e;
+                    break;
+                }
+                Err(e) => {
+                    let msg = format!("人体检测推理线程异常: {e}");
+                    outcome = TrackOutcome::Failed(msg.clone());
+                    stop_reason = msg;
+                    break;
+                }
+            };
+
+            frames_processed += 1;
+            let primary = select_primary_person(&persons, smoothed_center);
+            let tof_snap = self.tof.latest();
+            let tof_front_mm = tof_snap.as_ref().and_then(|s| s.front_distance_mm());
+            let tof_upper_mm = tof_snap.as_ref().and_then(|s| s.upper_center_distance_mm());
+            let tof_target = tof_snap.as_ref().and_then(|s| s.foreground_target());
+
+            // Fuse primary visual person detection with close-range 8×8 ToF leg cluster fallback.
+            // ToF-only fallback ONLY activates after YOLOX-Nano has locked onto a real person
+            // within the last 4.0s, preventing floor/chair false chases while seamlessly carrying
+            // through close-up leg-only frames!
+            let recent_vision = last_person_vision_at
+                .map(|t| t.elapsed() <= Duration::from_secs(4))
+                .unwrap_or(false);
+
+            let fused = if let Some(p) = primary {
+                last_person_vision_at = Some(Instant::now());
+                // Prefer front ToF or foreground cluster distance when consistent.
+                let dist = tof_front_mm.or_else(|| tof_target.map(|t| t.distance_mm));
+                // Aim smoothly at torso/waist center (avoid drifting upward toward the ceiling).
+                let aim_y = p.cy.clamp(0.25, 0.80);
+                Some((p.cx, aim_y, dist, Some(p.w), "person_vision"))
+            } else if recent_vision
+                && let Some(fg) = tof_target
+                && fg.cell_count >= 4
+                && fg.distance_mm <= 1650.0
+            {
+                let dist = tof_front_mm
+                    .map(|f| f.min(fg.distance_mm))
+                    .unwrap_or(fg.distance_mm);
+                Some((fg.cx, 0.50, Some(dist), None, "tof_legs"))
+            } else {
+                None
+            };
+
+            let cmd_vx: f64;
+            let cmd_vyaw: f64;
+            let phase: &str;
+            let source: &str;
+
+            if let Some((raw_cx, raw_cy, dist_mm, person_w, src)) = fused {
+                source = src;
+                last_seen_at = Some(Instant::now());
+                let (scx, scy) = match smoothed_center {
+                    Some((px, py)) => (0.55 * raw_cx + 0.45 * px, 0.55 * raw_cy + 0.45 * py),
+                    None => (raw_cx, raw_cy),
+                };
+                smoothed_center = Some((scx, scy));
+                let ex = scx as f64 - 0.5;
+                let ey = scy as f64 - 0.5;
+                if ex.abs() > 0.08 {
+                    last_seen_ex = ex;
+                }
+
+                // Keep head gaze centered gently; cap pitch in [-0.36, 0.05] so neither ceiling nor floor dominates.
+                let (ny, np, nr) = step_head_servo(
+                    head_yaw,
+                    head_pitch,
+                    ex,
+                    if src == "person_vision" { ey * 0.55 } else { 0.0 },
+                );
+                head_yaw = ny;
+                head_pitch = np.clamp(-0.36, 0.05);
+                head_roll = nr;
+
+                let emergency_close = dist_mm.is_some_and(|d| d <= 350.0);
+                let visually_huge = person_w.is_some_and(|w| w >= 0.65);
+                let visually_clear = person_w.map(|w| w < 0.56).unwrap_or(true);
+
+                // Hysteresis hold-and-resume state machine: never exits when close!
+                if emergency_close || dist_mm.is_some_and(|d| d <= hold_mm) || visually_huge {
+                    holding_close = true;
+                } else if holding_close
+                    && dist_mm.map(|d| d >= resume_mm).unwrap_or(true)
+                    && visually_clear
+                {
+                    holding_close = false;
+                }
+
+                let total_yaw = head_yaw - 0.58 * ex;
+                if holding_close {
+                    phase = "following_hold";
+                    cmd_vx = 0.0;
+                    // While waiting close by, gently pivot in place if user walks around to our side.
+                    if total_yaw.abs() > 0.48 {
+                        cmd_vyaw = (1.10 * total_yaw).clamp(-0.90, 0.90);
+                        head_yaw *= 0.88;
+                    } else {
+                        cmd_vyaw = 0.0;
+                    }
+                } else {
+                    phase = "following";
+                    if total_yaw.abs() > 0.78 {
+                        // Sharp >45° corner -> pivot in place quickly to face user.
+                        cmd_vx = 0.0;
+                        cmd_vyaw = (1.35 * total_yaw).clamp(-1.05, 1.05);
+                        head_yaw *= 0.82;
+                    } else {
+                        // Decisive forward stride (within velstand trained 0.40 m/s limit) +
+                        // curved walking up to ±45° so gentle steering never stalls into in-place shuffling!
+                        let base_speed = match dist_mm {
+                            Some(d) if d >= 1000.0 => 0.36,
+                            Some(d) if d >= resume_mm => 0.30,
+                            Some(_) => 0.22,
+                            None => {
+                                if primary.is_some_and(|p| p.h < 0.70) {
+                                    0.36
+                                } else {
+                                    0.28
+                                }
+                            }
+                        };
+                        cmd_vx = base_speed * total_yaw.cos().clamp(0.58, 1.0);
+                        cmd_vyaw = (1.25 * total_yaw).clamp(-1.05, 1.05);
+                        // Gently center neck while curving body toward target
+                        head_yaw *= 0.90;
+                    }
+                }
+                if let Ok(mut g) = hb_cmd.lock() {
+                    *g = (cmd_vx, cmd_vyaw);
+                }
+                let _ = self.send_head(head_yaw, head_pitch, head_roll).await;
+                let _ = self.send_move(cmd_vx, cmd_vyaw).await;
+            } else {
+                source = "searching";
+                let since_last_seen = last_seen_at
+                    .map(|t| t.elapsed())
+                    .unwrap_or_else(|| lost_since.elapsed());
+
+                if last_seen_at.is_some() && since_last_seen < Duration::from_millis(1400) {
+                    phase = "hold_lost";
+                    cmd_vx = 0.0;
+                    cmd_vyaw = 0.0;
+                    if let Ok(mut g) = hb_cmd.lock() {
+                        *g = (0.0, 0.0);
+                    }
+                    let _ = self.send_move(0.0, 0.0).await;
+                } else {
+                    if last_seen_at.is_some() {
+                        last_seen_at = None;
+                        smoothed_center = None;
+                        lost_since = Instant::now();
+                    }
+                    phase = "searching";
+                    let search_s = lost_since.elapsed().as_secs_f64();
+                    // Search toward the side where the person was last seen!
+                    let turn_sign = if last_seen_ex > 0.0 { -1.0 } else { 1.0 };
+                    if search_s < 2.6 {
+                        cmd_vx = 0.0;
+                        cmd_vyaw = 0.0;
+                        head_yaw = (search_s * 2.1).sin() * 1.05 * turn_sign;
+                        head_pitch = -0.18;
+                        head_roll = 0.0;
+                    } else if search_s < 14.0 {
+                        cmd_vx = 0.0;
+                        cmd_vyaw = 0.90 * turn_sign;
+                        head_yaw = 0.0;
+                        head_pitch = -0.18;
+                        head_roll = 0.0;
+                    } else {
+                        outcome = TrackOutcome::NotFound;
+                        stop_reason = "持续搜寻未发现目标，已退出跟随".into();
+                        info!("FollowMe 结束：{stop_reason}");
+                        break;
+                    }
+                    if let Ok(mut g) = hb_cmd.lock() {
+                        *g = (cmd_vx, cmd_vyaw);
+                    }
+                    let _ = self.send_head(head_yaw, head_pitch, head_roll).await;
+                    let _ = self.send_move(cmd_vx, cmd_vyaw).await;
+                }
+            }
+
+            if frames_processed == 1 || frames_processed.is_multiple_of(10) {
+                info!(
+                    "FollowMe 状态: phase={} src={} fps={:.1} vx={:.2} vyaw={:.2} tof={:?} person={:?}",
+                    phase,
+                    source,
+                    fps_ema,
+                    cmd_vx,
+                    cmd_vyaw,
+                    tof_front_mm.map(|d| d.round() as i32),
+                    primary.map(|p| (
+                        (p.cx * 100.0).round() / 100.0,
+                        (p.h * 100.0).round() / 100.0,
+                        (p.score * 100.0).round() / 100.0
+                    ))
+                );
+            }
+
+            let dt = tick_start.elapsed().as_secs_f64().max(1e-3);
+            let inst_fps = 1.0 / dt;
+            fps_ema = if fps_ema <= 0.1 {
+                inst_fps
+            } else {
+                0.25 * inst_fps + 0.75 * fps_ema
+            };
+            if let Ok(mut w) = self.status.write() {
+                w.active = true;
+                w.mode = Some(TrackMode::FollowMe);
+                w.phase = phase.to_owned();
+                w.source = source.to_owned();
+                w.fps = (fps_ema * 10.0).round() / 10.0;
+                w.frames_processed = frames_processed;
+                w.face = None;
+                w.person = primary;
+                w.tof_front_mm = tof_front_mm;
+                w.tof_upper_mm = tof_upper_mm;
+                w.tof_target = tof_target;
+                w.head_yaw = (head_yaw * 100.0).round() / 100.0;
+                w.head_pitch = (head_pitch * 100.0).round() / 100.0;
+                w.head_roll = (head_roll * 100.0).round() / 100.0;
+                w.cmd_vx = (cmd_vx * 100.0).round() / 100.0;
+                w.cmd_vyaw = (cmd_vyaw * 100.0).round() / 100.0;
+                w.elapsed_s = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+            }
+
+            let min_period = Duration::from_millis(85);
+            if let Some(rem) = min_period.checked_sub(tick_start.elapsed()) {
+                tokio::time::sleep(rem).await;
+            }
+        }
+
+        // Unconditional hardware cleanup: stop heartbeat & walking, recenter head, sleep camera, release lease!
+        hb_stop.store(true, Ordering::SeqCst);
+        hb_task.abort();
+        let _ = hb_task.await;
+        let _ = self.send_move(0.0, 0.0).await;
+        let _ = self
+            .gate
+            .rpc()
+            .call(
+                "robot.head",
+                json!({ "neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": 0.0 }),
+            )
+            .await;
+        frame_source.close().await;
+        if let Some(l) = lease.as_mut() {
+            l.release().await;
+        }
+
+        self.finish_status("idle", &stop_reason);
+        outcome
+    }
+
     async fn send_head(&self, yaw: f64, pitch: f64, roll: f64) -> Result<(), RobotError> {
         let neck_pitch = (-0.30 * pitch).clamp(-0.35, 0.35);
         self.gate
@@ -593,7 +1069,7 @@ impl VisualTracker {
             .call(
                 "robot.move",
                 json!({
-                    "vx": vx.clamp(-0.25, 0.25),
+                    "vx": vx.clamp(-0.30, 0.38),
                     "vy": 0.0,
                     "vyaw": vyaw.clamp(-1.20, 1.20),
                 }),
@@ -654,6 +1130,13 @@ pub fn match_stop_tracking_phrase(transcript: &str) -> bool {
         "结束追踪",
         "不用过来了",
         "别过来了",
+        "别跟了",
+        "不要跟了",
+        "停止跟随",
+        "退出跟随",
+        "关闭跟随",
+        "不用跟了",
+        "别跟着我",
     ];
     STOP_PHRASES.iter().any(|p| cleaned.contains(p))
 }
@@ -853,6 +1336,123 @@ mod tests {
                 .iter()
                 .any(|(m, p)| m == "robot.move" && p["vx"].as_f64().unwrap_or(0.0) > 0.10),
             "expected forward walk before ToF brake"
+        );
+        let last_move = calls.iter().rev().find(|(m, _)| m == "robot.move").unwrap();
+        assert_eq!(last_move.1["vx"], 0.0);
+        assert_eq!(last_move.1["vyaw"], 0.0);
+    }
+
+    struct ScriptedPersonDetector {
+        step: usize,
+        tof: Arc<MockTof>,
+    }
+
+    impl PersonDetector for ScriptedPersonDetector {
+        fn detect_uyvy(&mut self, _: &RawUyvyFrame) -> Result<Vec<PersonDetection>, String> {
+            self.step += 1;
+            match self.step {
+                // Phase 1: user stands close (400mm) -> FollowMe must HOLD without exiting!
+                1..=3 => {
+                    *self.tof.dist_mm.lock().unwrap() = 400;
+                    Ok(vec![PersonDetection {
+                        cx: 0.50,
+                        cy: 0.52,
+                        w: 0.42,
+                        h: 0.78,
+                        score: 0.88,
+                    }])
+                }
+                // Phase 2: user turns around & walks away (1150mm) -> FollowMe resumes brisk walk!
+                4..=7 => {
+                    *self.tof.dist_mm.lock().unwrap() = 1150;
+                    Ok(vec![PersonDetection {
+                        cx: 0.52,
+                        cy: 0.48,
+                        w: 0.28,
+                        h: 0.62,
+                        score: 0.85,
+                    }])
+                }
+                // Phase 3: close legs-only frames where YOLOX returns empty -> 8x8 ToF legs keeps following!
+                _ => {
+                    *self.tof.dist_mm.lock().unwrap() = 860;
+                    Ok(vec![])
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_follow_me_holds_when_close_resumes_on_walk_and_tracks_tof_legs() {
+        let rpc = Arc::new(MockRpc {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let gate = Arc::new(RobotActionGate::with_rpc(
+            RobotConfig {
+                padd_lease_enabled: false,
+                follow_me_max_s: 15.0,
+                follow_hold_tof_mm: 500.0,
+                follow_resume_tof_mm: 660.0,
+                ..Default::default()
+            },
+            rpc.clone(),
+        ));
+        let tof = Arc::new(MockTof {
+            dist_mm: StdMutex::new(400),
+        });
+        let tof_for_det = Arc::clone(&tof);
+
+        let tracker = VisualTracker::with_detector_factories(
+            gate,
+            Arc::new(MockCamera),
+            tof,
+            Arc::new(|_| Err("unused face detector".into())),
+            Arc::new(move |_| {
+                Ok(Box::new(ScriptedPersonDetector {
+                    step: 0,
+                    tof: Arc::clone(&tof_for_det),
+                }))
+            }),
+        );
+
+        tracker.start(TrackMode::FollowMe, None).await.unwrap();
+
+        // Wait until >= 10 frames have been processed across all 3 phases.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_hold = false;
+        let mut saw_tof_legs = false;
+        while Instant::now() < deadline {
+            let st = tracker.status();
+            if st.phase == "following_hold" {
+                saw_hold = true;
+            }
+            if st.source == "tof_legs" && st.cmd_vx > 0.10 {
+                saw_tof_legs = true;
+            }
+            if st.frames_processed >= 10 && saw_tof_legs {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(45)).await;
+        }
+        assert!(
+            tracker.is_active(),
+            "FollowMe must NOT exit on close proximity like ComeToMe"
+        );
+        assert!(saw_hold, "FollowMe should pause in following_hold at 400mm");
+        assert!(
+            saw_tof_legs,
+            "FollowMe should seamlessly track via 8x8 ToF legs fallback when visual box drops"
+        );
+
+        assert!(tracker.stop("测试停止跟随").await);
+        assert!(!tracker.is_active());
+
+        let calls = rpc.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(m, p)| m == "robot.move" && p["vx"].as_f64().unwrap_or(0.0) >= 0.20),
+            "FollowMe should resume brisk walking when user steps out to 1150mm"
         );
         let last_move = calls.iter().rev().find(|(m, _)| m == "robot.move").unwrap();
         assert_eq!(last_move.1["vx"], 0.0);

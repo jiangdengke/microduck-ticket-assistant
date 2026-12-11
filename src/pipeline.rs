@@ -30,8 +30,8 @@ use crate::lounge::{LoungeDistanceCatalog, extract_gate_from_text};
 use crate::robot::{
     ActionExecutionRecord, ActionRouter, BailianActionRouter, CUSTOM_ACTIONS, OnTrackComplete,
     RobotActionGate, RobotError, RouteDecision, SequenceStep, TrackMode, TrackOutcome,
-    VisualTracker, find_custom_action, match_instant_relax_phrase, match_stop_tracking_phrase,
-    match_voice_enable_phrase,
+    VisualTracker, find_custom_action, is_wake_or_noise_only, match_fast_robot_command,
+    match_instant_relax_phrase, match_stop_tracking_phrase, match_voice_enable_phrase,
 };
 use crate::tts::{AudioFormat, TTSAudio, TTSEngine, TTSOptions, build_tts_engine};
 
@@ -141,6 +141,7 @@ pub struct TicketAssistantPipeline {
     state: StdMutex<PipelineState>,
     busy_lock: Mutex<()>,
     asr_lock: Mutex<()>,
+    pending_voice_segment: StdMutex<Option<SpeechSegment>>,
     prompt_cache: Mutex<Option<(String, TTSAudio)>>,
     ack_tone_pcm: Vec<u8>,
     last_trigger_mono: StdMutex<Option<Instant>>,
@@ -243,10 +244,14 @@ impl TicketAssistantPipeline {
             None
         };
 
-        let ack_tone_pcm = build_soft_ack_tone_pcm16(
-            config.audio.speaker_sample_rate,
-            config.voice_ack_cue_volume,
-        );
+        let ack_tone_pcm = if config.voice_ack_cue_enabled {
+            build_soft_ack_tone_pcm16(
+                config.audio.speaker_sample_rate,
+                config.voice_ack_cue_volume,
+            )
+        } else {
+            Vec::new()
+        };
 
         let (tof_stream, visual_tracker) = if let Some(gate) = &robot_gate {
             let tof = TofStream::new(&config.robot.tof_socket_path);
@@ -276,6 +281,7 @@ impl TicketAssistantPipeline {
             }),
             busy_lock: Mutex::new(()),
             asr_lock: Mutex::new(()),
+            pending_voice_segment: StdMutex::new(None),
             prompt_cache: Mutex::new(None),
             ack_tone_pcm,
             last_trigger_mono: StdMutex::new(None),
@@ -545,19 +551,18 @@ impl TicketAssistantPipeline {
             let Some(pipe) = weak.upgrade() else {
                 return;
             };
-            if done_mode == TrackMode::ComeToMe {
-                let speech = match outcome {
-                    TrackOutcome::Arrived => Some("我过来啦！"),
-                    TrackOutcome::NotFound => Some("我转了一圈，没找到你呀。"),
-                    _ => None,
-                };
-                if let Some(line) = speech {
-                    rt.spawn(async move {
-                        if let Err(e) = pipe.speak_text(line).await {
-                            debug!("视觉追踪到达播报失败: {e}");
-                        }
-                    });
-                }
+            let speech = match (done_mode, outcome) {
+                (TrackMode::ComeToMe, TrackOutcome::Arrived) => Some("我过来啦！"),
+                (TrackMode::ComeToMe, TrackOutcome::NotFound) => Some("我转了一圈，没找到你呀。"),
+                (TrackMode::FollowMe, TrackOutcome::NotFound) => Some("跟丢啦，找不到你了。"),
+                _ => None,
+            };
+            if let Some(line) = speech {
+                rt.spawn(async move {
+                    if let Err(e) = pipe.speak_text(line).await {
+                        debug!("视觉追踪状态播报失败: {e}");
+                    }
+                });
             }
         });
 
@@ -565,6 +570,7 @@ impl TicketAssistantPipeline {
         let tool_name = match mode {
             TrackMode::EyeTrack => "start_eye_tracking",
             TrackMode::ComeToMe => "come_to_me",
+            TrackMode::FollowMe => "follow_me",
         };
         let rec = ActionExecutionRecord {
             tool: tool_name.into(),
@@ -685,13 +691,7 @@ impl TicketAssistantPipeline {
                         let audio_fut = async {
                             tokio::select! {
                                 _ = cancel_rx => {
-                                    if let Some(tracker) = &self.visual_tracker {
-            tracker.stop("服务停止").await;
-        }
-        if let Some(tof) = &self.tof_stream {
-            tof.stop();
-        }
-        self.speaker.stop_current().await;
+                                    self.speaker.stop_current().await;
                                 }
                                 _ = async {
                                     if delay_ms > 0 {
@@ -820,6 +820,16 @@ impl TicketAssistantPipeline {
             return Ok(resp);
         }
 
+        if is_wake_or_noise_only(cleaned) {
+            return Ok(json!({
+                "ok": true,
+                "text": cleaned,
+                "fast_path": true,
+                "decision": "stay_silent",
+                "executed": false,
+            }));
+        }
+
         let fast_keywords: Vec<String> = self
             .config
             .asr
@@ -856,6 +866,60 @@ impl TicketAssistantPipeline {
                     }
                     Err(e) => {
                         resp["ok"] = json!(false);
+                        resp["error"] = json!(e.to_string());
+                    }
+                }
+            }
+            return Ok(resp);
+        }
+
+        if let Some((tool, arguments)) = match_fast_robot_command(
+            cleaned,
+            self.is_tracking_active(),
+            self.config.robot.allow_voice_enable,
+        ) {
+            let mut resp = json!({
+                "ok": true,
+                "text": cleaned,
+                "fast_path": true,
+                "decision": "robot_action",
+                "tool": tool,
+                "arguments": arguments,
+                "executed": false,
+            });
+            if execute {
+                let exec_res = match tool.as_str() {
+                    "enable_robot" => {
+                        if !self.config.robot.allow_voice_enable
+                            || !match_voice_enable_phrase(cleaned)
+                        {
+                            Err(RobotError::Denied(
+                                "语音使能双保险拦截：原话未命中明确使能口令或已关闭语音使能"
+                                    .into(),
+                            ))
+                        } else {
+                            self.enable_robot_motion().await
+                        }
+                    }
+                    "relax_robot" => self.relax_robot_motion().await,
+                    "start_eye_tracking" => {
+                        self.start_visual_tracking(TrackMode::EyeTrack).await
+                    }
+                    "come_to_me" => self.start_visual_tracking(TrackMode::ComeToMe).await,
+                    "follow_me" => self.start_visual_tracking(TrackMode::FollowMe).await,
+                    "stop_tracking" => {
+                        Ok(self.stop_visual_tracking("HTTP 路由停止追踪").await)
+                    }
+                    _ => self.execute_robot_tool(&tool, &arguments).await,
+                };
+                match exec_res {
+                    Ok(rec) => {
+                        resp["executed"] = json!(true);
+                        resp["execution"] = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                    }
+                    Err(e) => {
+                        resp["ok"] = json!(false);
+                        resp["executed"] = json!(false);
                         resp["error"] = json!(e.to_string());
                     }
                 }
@@ -938,6 +1002,7 @@ impl TicketAssistantPipeline {
                             self.start_visual_tracking(TrackMode::EyeTrack).await
                         }
                         "come_to_me" => self.start_visual_tracking(TrackMode::ComeToMe).await,
+                        "follow_me" => self.start_visual_tracking(TrackMode::FollowMe).await,
                         "stop_tracking" => {
                             Ok(self.stop_visual_tracking("HTTP 路由停止追踪").await)
                         }
@@ -1384,24 +1449,193 @@ impl TicketAssistantPipeline {
     }
 
     pub async fn handle_voice_segment(self: &Arc<Self>, segment: SpeechSegment) {
-        if let Ok(slot) = self.last_trigger_mono.lock()
-            && let Some(prev) = *slot
-            && prev.elapsed().as_secs_f64() < self.config.trigger_cooldown_s
-        {
-            debug!(
-                "语音触发处于冷却期，忽略本次语音段 ({:.2}s)",
-                segment.duration_s
-            );
+        let Ok(_asr_guard) = self.asr_lock.try_lock() else {
+            // Latest-wins 1-slot buffer: never drop a follow-up command spoken right after a
+            // wake word or while the previous utterance is still in ASR/LLM/action!
+            if let Ok(mut slot) = self.pending_voice_segment.lock() {
+                *slot = Some(segment);
+            }
+            debug!("上一句语音仍在处理，已缓存最新语音段待立即接续");
+            return;
+        };
+
+        let mut next_seg = Some(segment);
+        while let Some(seg) = next_seg {
+            self.process_single_voice_segment(seg).await;
+            next_seg = self
+                .pending_voice_segment
+                .lock()
+                .ok()
+                .and_then(|mut s| s.take());
+        }
+    }
+
+    async fn dispatch_voice_robot_action(
+        self: &Arc<Self>,
+        gate: &Arc<RobotActionGate>,
+        transcript: &str,
+        tool: &str,
+        arguments: &Value,
+    ) {
+        if let Ok(mut s) = self.state.lock() {
+            s.last_keyword = format!("robot:{tool}");
+        }
+        if tool == "enable_robot" {
+            if !self.config.robot.allow_voice_enable || !match_voice_enable_phrase(transcript) {
+                warn!(
+                    "语音使能双保险拦截（忽略大模型误触发）: allow={} transcript={:?}",
+                    self.config.robot.allow_voice_enable, transcript
+                );
+                return;
+            }
+            let pre = gate.readiness().await;
+            if pre.motion_ready {
+                if self.is_tracking_active() {
+                    debug!("视觉追踪进行中忽略重复的 enable_robot 提示");
+                } else {
+                    info!("机器人已处于使能就绪状态，无需重复上力");
+                    let _ = self.speak_text("我已经是使能状态了。").await;
+                }
+                return;
+            }
+            let warning = self.config.robot.enable_warning_text.trim().to_owned();
+            if !warning.is_empty()
+                && let Err(se) = self.speak_text(&warning).await
+            {
+                debug!("播报使能前安全提示失败（继续上力）: {se}");
+            }
+            match self.enable_robot_motion().await {
+                Ok(rec) => {
+                    info!("语音触发两步使能完成: {}", rec.message);
+                    if rec.status == "already_enabled" {
+                        let _ = self.speak_text("我已经是使能状态了。").await;
+                    } else {
+                        let _ = self.speak_text("已使能就绪。").await;
+                    }
+                }
+                Err(e) => {
+                    warn!("语音触发两步使能失败: {e}");
+                    if self.config.robot.speak_on_denied {
+                        let _ = self
+                            .speak_text("使能失败，请检查小鸭姿态后重试。")
+                            .await;
+                    }
+                }
+            }
             return;
         }
+        if tool == "relax_robot" {
+            match self.relax_robot_motion().await {
+                Ok(rec) => {
+                    info!("语音触发卸力完成: {}", rec.message);
+                    let _ = self.speak_text("已卸力放松。").await;
+                }
+                Err(e) => {
+                    warn!("语音触发卸力失败: {e}");
+                }
+            }
+            return;
+        }
+        if matches!(tool, "start_eye_tracking" | "come_to_me" | "follow_me") {
+            let mode = match tool {
+                "come_to_me" => TrackMode::ComeToMe,
+                "follow_me" => TrackMode::FollowMe,
+                _ => TrackMode::EyeTrack,
+            };
+            match self.start_visual_tracking(mode).await {
+                Ok(rec) => {
+                    info!("语音触发视觉追踪已启动: {} ({})", rec.tool, rec.message);
+                    if mode == TrackMode::FollowMe {
+                        let pipe = Arc::clone(self);
+                        tokio::spawn(async move {
+                            let _ = pipe.speak_text("好的，我跟着你走！").await;
+                        });
+                    }
+                }
+                Err(e) => {
+                    warn!("语音触发视觉追踪被拦截/失败: {e}");
+                    if self.config.robot.speak_on_denied {
+                        let hint = format_denied_speech(
+                            &e.to_string(),
+                            self.config.robot.allow_voice_enable,
+                        );
+                        let _ = self.speak_text(hint).await;
+                    }
+                }
+            }
+            return;
+        }
+        if tool == "stop_tracking" {
+            let rec = self.stop_visual_tracking("语音指令停止追踪").await;
+            info!("语音触发停止视觉追踪: {}", rec.message);
+            if rec.status == "stopped" {
+                let _ = self.speak_text("好的，已停下。").await;
+            }
+            return;
+        }
+        if tool == "chat_react" {
+            if self.is_tracking_active() {
+                debug!("视觉追踪进行中，跳过正常聊天附和表情");
+                return;
+            }
+            if !self.config.robot.chat_react_enabled {
+                debug!("聊天附和表情已关闭，静默忽略");
+                return;
+            }
+            let eff_chars = effective_chat_chars(transcript);
+            if eff_chars < self.config.robot.chat_react_min_chars {
+                debug!(
+                    "语音内容过短（{}字 < {}），跳过聊天附和表情: {:?}",
+                    eff_chars, self.config.robot.chat_react_min_chars, transcript
+                );
+                return;
+            }
+            if let Ok(slot) = self.last_chat_react_mono.lock()
+                && let Some(prev) = *slot
+                && prev.elapsed().as_secs_f64() < self.config.robot.chat_react_cooldown_s
+            {
+                debug!(
+                    "聊天附和表情处于冷却期（{:.1}s），跳过本次附和",
+                    self.config.robot.chat_react_cooldown_s
+                );
+                return;
+            }
+            // Never nag aloud when unhomed/disabled during casual human chat!
+            if !gate.readiness().await.motion_ready {
+                debug!("正常聊天附和跳过：机器人当前未使能（静默不打扰）");
+                return;
+            }
+            if let Ok(mut slot) = self.last_chat_react_mono.lock() {
+                *slot = Some(Instant::now());
+            }
+            match self.execute_robot_tool("chat_react", arguments).await {
+                Ok(rec) => info!("聊天微表情附和完成: {} ({:?})", rec.message, transcript),
+                Err(e) => debug!("聊天微表情附和跳过（静默不播报）: {e}"),
+            }
+            return;
+        }
+        match self.execute_robot_tool(tool, arguments).await {
+            Ok(rec) => info!("语音触发机器人动作完成: {} ({})", rec.tool, rec.message),
+            Err(e) => {
+                warn!("语音触发机器人动作被拦截/失败: {e}");
+                if self.config.robot.speak_on_denied {
+                    let hint = format_denied_speech(
+                        &e.to_string(),
+                        self.config.robot.allow_voice_enable,
+                    );
+                    if let Err(se) = self.speak_text(hint).await {
+                        debug!("播报动作拦截提示失败: {se}");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn process_single_voice_segment(self: &Arc<Self>, segment: SpeechSegment) {
         if self.busy_lock.try_lock().is_err() {
             debug!("业务流程执行中，忽略重叠语音触发");
             return;
         }
-        let Ok(_asr_guard) = self.asr_lock.try_lock() else {
-            debug!("上一句语音仍在转写，忽略重叠片段");
-            return;
-        };
 
         let mut trigger_source = "voice_vad".to_owned();
         let mut user_prompt: Option<String> = None;
@@ -1453,7 +1687,7 @@ impl TicketAssistantPipeline {
                 }
                 return;
             }
-            // 0ms fast-path voice interrupt while eye-tracking or come-to-me is active
+            // 0ms fast-path voice interrupt while eye-tracking, come-to-me, or follow-me is active
             if self.is_tracking_active() && match_stop_tracking_phrase(&transcript) {
                 info!(
                     "语音命中即时停止追踪口令 ({}ms): {:?} -> 立即停步回正",
@@ -1474,6 +1708,30 @@ impl TicketAssistantPipeline {
             }
 
             let robot_routing = self.robot_gate.is_some() && self.action_router.is_some();
+            // 0ms ignore for pure wake words / punctuation (e.g. "小鸭", "。") so they never
+            // stall the pipeline for 3s in LLM and swallow the real command that follows!
+            if robot_routing && is_wake_or_noise_only(&transcript) {
+                info!(
+                    "纯唤醒词/语气词 ({}ms): {:?} -> 0ms 快速放行",
+                    asr_res.latency_ms,
+                    if transcript.is_empty() {
+                        "(空)"
+                    } else {
+                        transcript.as_str()
+                    }
+                );
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.last_transcript = transcript;
+                    s.last_keyword = String::new();
+                    s.last_transcript_at = unix_now_f64();
+                }
+                if let Some(h) = cue_handle {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+                }
+                return;
+            }
+
             let fast_keywords: Vec<String> = if robot_routing {
                 self.config
                     .asr
@@ -1502,6 +1760,26 @@ impl TicketAssistantPipeline {
                 user_prompt = Some(format!(
                     "用户语音指令：「{transcript}」。请从相机画面中提取机票或登机牌信息并简短中文播报。"
                 ));
+            } else if let Some(gate) = &self.robot_gate
+                && let Some((tool, arguments)) = match_fast_robot_command(
+                    &transcript,
+                    self.is_tracking_active(),
+                    self.config.robot.allow_voice_enable,
+                )
+            {
+                info!(
+                    "语音命中 0ms 本地直通指令 (ASR {}ms): {:?} -> {}({})",
+                    asr_res.latency_ms, transcript, tool, arguments
+                );
+                if let Some(h) = cue_handle {
+                    let _ = tokio::time::timeout(Duration::from_millis(800), h).await;
+                }
+                if gate.catalog().is_empty() {
+                    let _ = gate.refresh_catalog().await;
+                }
+                self.dispatch_voice_robot_action(gate, &transcript, &tool, &arguments)
+                    .await;
+                return;
             } else if let (Some(gate), Some(router)) = (&self.robot_gate, &self.action_router) {
                 if transcript.is_empty() {
                     info!("语音转写为空 ({}ms)，静默忽略", asr_res.latency_ms);
@@ -1545,158 +1823,11 @@ impl TicketAssistantPipeline {
                             "语音经大模型路由命中机器人动作 (ASR {}ms + LLM {}ms): {:?} -> {}({})",
                             asr_res.latency_ms, latency_ms, transcript, tool, arguments
                         );
-                        if let Ok(mut s) = self.state.lock() {
-                            s.last_keyword = format!("robot:{tool}");
-                        }
                         if let Some(h) = cue_handle {
                             let _ = tokio::time::timeout(Duration::from_millis(1500), h).await;
                         }
-                        if tool == "enable_robot" {
-                            if !self.config.robot.allow_voice_enable
-                                || !match_voice_enable_phrase(&transcript)
-                            {
-                                warn!(
-                                    "语音使能双保险拦截（忽略大模型误触发）: allow={} transcript={:?}",
-                                    self.config.robot.allow_voice_enable, transcript
-                                );
-                                return;
-                            }
-                            let pre = gate.readiness().await;
-                            if pre.motion_ready {
-                                info!("机器人已处于使能就绪状态，无需重复上力");
-                                let _ = self.speak_text("我已经是使能状态了。").await;
-                                return;
-                            }
-                            let warning = self.config.robot.enable_warning_text.trim().to_owned();
-                            if !warning.is_empty()
-                                && let Err(se) = self.speak_text(&warning).await
-                            {
-                                debug!("播报使能前安全提示失败（继续上力）: {se}");
-                            }
-                            match self.enable_robot_motion().await {
-                                Ok(rec) => {
-                                    info!("语音触发两步使能完成: {}", rec.message);
-                                    if rec.status == "already_enabled" {
-                                        let _ = self.speak_text("我已经是使能状态了。").await;
-                                    } else {
-                                        let _ = self.speak_text("已使能就绪。").await;
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!("语音触发两步使能失败: {e}");
-                                    if self.config.robot.speak_on_denied {
-                                        let _ = self
-                                            .speak_text("使能失败，请检查小鸭姿态后重试。")
-                                            .await;
-                                    }
-                                }
-                            }
-                            return;
-                        }
-                        if tool == "relax_robot" {
-                            match self.relax_robot_motion().await {
-                                Ok(rec) => {
-                                    info!("语音触发卸力完成: {}", rec.message);
-                                    let _ = self.speak_text("已卸力放松。").await;
-                                }
-                                Err(e) => {
-                                    warn!("语音触发卸力失败: {e}");
-                                }
-                            }
-                            return;
-                        }
-                        if tool == "start_eye_tracking" || tool == "come_to_me" {
-                            let mode = if tool == "come_to_me" {
-                                TrackMode::ComeToMe
-                            } else {
-                                TrackMode::EyeTrack
-                            };
-                            match self.start_visual_tracking(mode).await {
-                                Ok(rec) => info!(
-                                    "语音触发视觉追踪已启动: {} ({})",
-                                    rec.tool, rec.message
-                                ),
-                                Err(e) => {
-                                    warn!("语音触发视觉追踪被拦截/失败: {e}");
-                                    if self.config.robot.speak_on_denied {
-                                        let hint = format_denied_speech(
-                                            &e.to_string(),
-                                            self.config.robot.allow_voice_enable,
-                                        );
-                                        let _ = self.speak_text(hint).await;
-                                    }
-                                }
-                            }
-                            return;
-                        }
-                        if tool == "stop_tracking" {
-                            let rec = self.stop_visual_tracking("语音指令停止追踪").await;
-                            info!("语音触发停止视觉追踪: {}", rec.message);
-                            if rec.status == "stopped" {
-                                let _ = self.speak_text("好的，已停下。").await;
-                            }
-                            return;
-                        }
-                        if tool == "chat_react" {
-                            if self.is_tracking_active() {
-                                debug!("视觉追踪进行中，跳过正常聊天附和表情");
-                                return;
-                            }
-                            if !self.config.robot.chat_react_enabled {
-                                debug!("聊天附和表情已关闭，静默忽略");
-                                return;
-                            }
-                            let eff_chars = effective_chat_chars(&transcript);
-                            if eff_chars < self.config.robot.chat_react_min_chars {
-                                debug!(
-                                    "语音内容过短（{}字 < {}），跳过聊天附和表情: {:?}",
-                                    eff_chars, self.config.robot.chat_react_min_chars, transcript
-                                );
-                                return;
-                            }
-                            if let Ok(slot) = self.last_chat_react_mono.lock()
-                                && let Some(prev) = *slot
-                                && prev.elapsed().as_secs_f64()
-                                    < self.config.robot.chat_react_cooldown_s
-                            {
-                                debug!(
-                                    "聊天附和表情处于冷却期（{:.1}s），跳过本次附和",
-                                    self.config.robot.chat_react_cooldown_s
-                                );
-                                return;
-                            }
-                            // Never nag aloud when unhomed/disabled during casual human chat!
-                            if !gate.readiness().await.motion_ready {
-                                debug!("正常聊天附和跳过：机器人当前未使能（静默不打扰）");
-                                return;
-                            }
-                            if let Ok(mut slot) = self.last_chat_react_mono.lock() {
-                                *slot = Some(Instant::now());
-                            }
-                            match self.execute_robot_tool("chat_react", &arguments).await {
-                                Ok(rec) => info!(
-                                    "聊天微表情附和完成: {} ({:?})",
-                                    rec.message, transcript
-                                ),
-                                Err(e) => debug!("聊天微表情附和跳过（静默不播报）: {e}"),
-                            }
-                            return;
-                        }
-                        match self.execute_robot_tool(&tool, &arguments).await {
-                            Ok(rec) => info!("语音触发机器人动作完成: {} ({})", rec.tool, rec.message),
-                            Err(e) => {
-                                warn!("语音触发机器人动作被拦截/失败: {e}");
-                                if self.config.robot.speak_on_denied {
-                                    let hint = format_denied_speech(
-                                        &e.to_string(),
-                                        self.config.robot.allow_voice_enable,
-                                    );
-                                    if let Err(se) = self.speak_text(hint).await {
-                                        debug!("播报动作拦截提示失败: {se}");
-                                    }
-                                }
-                            }
-                        }
+                        self.dispatch_voice_robot_action(gate, &transcript, &tool, &arguments)
+                            .await;
                         return;
                     }
                     Err(e) => {
@@ -1722,6 +1853,17 @@ impl TicketAssistantPipeline {
                 }
                 return;
             }
+        }
+
+        if let Ok(slot) = self.last_trigger_mono.lock()
+            && let Some(prev) = *slot
+            && prev.elapsed().as_secs_f64() < self.config.trigger_cooldown_s
+        {
+            debug!(
+                "机票识别触发处于冷却期，忽略本次语音触发 ({:.2}s)",
+                segment.duration_s
+            );
+            return;
         }
 
         if let Some(h) = cue_handle {

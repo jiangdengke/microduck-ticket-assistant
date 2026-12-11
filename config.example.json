@@ -17,7 +17,7 @@
     "vad_noise_multiplier": 1.65,
     "vad_sustain_ratio": 0.72,
     "vad_start_frames": 2,
-    "vad_silence_ms": 600,
+    "vad_silence_ms": 750,
     "vad_min_speech_ms": 220,
     "vad_max_speech_ms": 6000,
     "vad_preroll_ms": 500,
@@ -110,7 +110,11 @@
     "come_to_me_max_s": 15.0,
     "come_stop_tof_mm": 420.0,
     "come_slow_tof_mm": 650.0,
-    "come_stop_face_h": 0.38
+    "come_stop_face_h": 0.38,
+    "follow_me_max_s": 180.0,
+    "follow_hold_tof_mm": 500.0,
+    "follow_resume_tof_mm": 660.0,
+    "follow_person_threshold": 0.32
   },
   "server": {
     "enabled": true,
@@ -120,7 +124,7 @@
   "trigger_cooldown_s": 2.0,
   "announce_before_scan": true,
   "scanning_prompt_text": "收到，正在识别机票信息，请稍候。",
-  "voice_ack_cue_enabled": true,
+  "voice_ack_cue_enabled": false,
   "voice_ack_cue_volume": 0.12,
   "save_artifacts_dir": "/tmp/ticket-assistant-captures"
 }

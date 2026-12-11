@@ -1347,3 +1347,120 @@ async fn test_ticket_speech_drives_lip_sync_and_closes_mouth() {
 
     pipeline.stop().await;
 }
+
+struct DelayedASR {
+    texts: Mutex<VecDeque<String>>,
+    delay: Duration,
+}
+
+#[async_trait]
+impl ASREngine for DelayedASR {
+    fn name(&self) -> &str {
+        "delayed_fake"
+    }
+
+    async fn transcribe(&self, _audio_wav: &[u8]) -> Result<ASRResult, ASRError> {
+        tokio::time::sleep(self.delay).await;
+        let text = self.texts.lock().unwrap().pop_front().unwrap_or_default();
+        Ok(ASRResult {
+            text,
+            provider: "delayed_fake".into(),
+            latency_ms: self.delay.as_millis() as u64,
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_fast_path_wake_filter_and_pending_voice_queue() {
+    let mut cfg = AppConfig {
+        announce_before_scan: false,
+        voice_ack_cue_enabled: false,
+        trigger_cooldown_s: 0.0,
+        ..Default::default()
+    };
+    cfg.tts.provider = "mock".into();
+    cfg.asr.keyword_required = true;
+    cfg.robot.enabled = true;
+    cfg.robot.padd_lease_enabled = false;
+
+    let mic = Arc::new(FakeMic::new());
+    let cam = Arc::new(FakeCamera::new());
+    let spk = Arc::new(FakeSpeaker::new());
+    let rec = Arc::new(CustomRecognizer {
+        gate: "414".into(),
+        flight: "CA1502".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let asr = Arc::new(DelayedASR {
+        texts: Mutex::new(VecDeque::from([
+            "小鸭".into(),
+            "向右转".into(),
+            "先向右转，然后大笑".into(),
+        ])),
+        delay: Duration::from_millis(60),
+    });
+    let tts = build_tts_engine(cfg.tts.clone()).unwrap();
+    let rpc = Arc::new(MockRobotRpc::new(true));
+    let gate = Arc::new(RobotActionGate::with_rpc(cfg.robot.clone(), rpc.clone()));
+    let router = Arc::new(FakeActionRouter::new());
+
+    let pipeline = TicketAssistantPipeline::with_robot_components(
+        cfg,
+        mic,
+        cam,
+        spk,
+        rec,
+        Some(asr),
+        tts,
+        Some(gate),
+        Some(router.clone()),
+    );
+    pipeline.start(true).await.unwrap();
+
+    let seg = SpeechSegment {
+        pcm16: vec![0, 0],
+        wav_bytes: b"RIFFwav".to_vec(),
+        sample_rate: 16000,
+        channels: 1,
+        duration_s: 0.8,
+        peak_dbfs: -20.0,
+        rms_dbfs: -25.0,
+        captured_at: 1.0,
+    };
+
+    // Simulate speaking "小鸭" followed 20ms later by "向右转" while ASR is still busy:
+    // "小鸭" must be 0ms ignored without calling LLM, and "向右转" must be queued (NOT dropped!)
+    // and execute calibrated 2.3s right turn via 0ms fast-path!
+    let p1 = pipeline.clone();
+    let s1 = seg.clone();
+    let h1 = tokio::spawn(async move {
+        p1.handle_voice_segment(s1).await;
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    pipeline.handle_voice_segment(seg.clone()).await;
+    h1.await.unwrap();
+
+    assert_eq!(
+        router.seen.lock().unwrap().len(),
+        0,
+        "pure wake word and direct turn command must NOT call slow LLM router"
+    );
+    assert!(
+        rpc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "robot.move" && p["vyaw"].as_f64() == Some(-1.0)),
+        "queued right-turn command after wake word must execute robot.move(vyaw=-1.0)"
+    );
+
+    // Multi-step combo MUST still route through the LLM router!
+    pipeline.handle_voice_segment(seg).await;
+    assert_eq!(
+        router.seen.lock().unwrap().len(),
+        1,
+        "multi-step combo must still go through LLM ActionRouter"
+    );
+
+    pipeline.stop().await;
+}

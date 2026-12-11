@@ -296,7 +296,7 @@ async fn handle_robot_track_start(
     let Some(mode) = TrackMode::from_str_loose(mode_raw) else {
         return no_store_json(
             StatusCode::BAD_REQUEST,
-            json!({ "ok": false, "error": format!("无效追踪模式：{mode_raw}（可选 eye 或 come）") }),
+            json!({ "ok": false, "error": format!("无效追踪模式：{mode_raw}（可选 eye、come 或 follow）") }),
         );
     };
     match pipeline.start_visual_tracking(mode).await {
