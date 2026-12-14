@@ -1,22 +1,65 @@
-# Microduck 鸭子本机独立版：机票识别语音助手（Rust）
+# Microduck 鸭子本机独立版：机票识别与全能语音交互助手（Rust）
 
 [![CI](https://github.com/jiangdengke/microduck-ticket-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/jiangdengke/microduck-ticket-assistant/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jiangdengke/microduck-ticket-assistant)](https://github.com/jiangdengke/microduck-ticket-assistant/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Target](https://img.shields.io/badge/target-ARM64%20(Radxa%20ZERO%203W)-orange)](.cargo/config.toml)
 
-直接运行在 Microduck 鸭子本机（Radxa ZERO 3W / Debian ARM64）上的 **Rust 原生单二进制**语音 + 视觉机票识别助手，与官方固件栈（`robotd` / `mediad` / `padd` / `tofd`）保持统一，开机自启、零 `.venv`、脱离电脑即可工作：
+直接运行在 Microduck 鸭子本机（Radxa ZERO 3W / Debian ARM64）上的 **Rust 原生单二进制**全能语音与视觉交互系统，与官方固件栈（`robotd` / `mediad` / `padd` / `tofd`）深度融合，开机自启、零 `.venv`、脱离电脑与手柄即可独立工作。
 
-- **HAT 麦克风 + 本地 Silero ONNX 神经网络人声检测**：通过 ALSA（`plughw:aic3104`）采集板载右声道（`Mic3R`）16kHz 音频流，自动启用 `aic3104` 硬件高通滤波（`ADC HPF`）消除直流漂移；通过 `ort`（`load-dynamic`）复用板载已预装的 `libonnxruntime.so`（与官方 `robotd` 方案一致，内嵌官方 `silero_vad.onnx`，缺失时自动回退自适应能量 VAD），精准过滤敲键盘、抖动纸张、碰桌等非人声杂音。
-- **关键词语音门控（ASR）**：基于 `reqwest`（`rustls`）调用阿里云百炼 `qwen3-omni-flash` 流式 SSE 快速转写（~500–800ms），默认命中 `机票 / 登机牌 / 航班 / 登机口 / 查票 / 小鸭` 等关键词才触发拍照，闲聊与环境音静默忽略。
-- **不抢占相机的按需抓拍（`mediad`）**：通过 `tokio-tungstenite` 连接 `ws://127.0.0.1:8443` 申请临时唤醒租约、经 `/run/mediad/media.sock` 监测自动曝光稳定（上限 2.5s），再从 `http://127.0.0.1:8080/frame` 获取已旋转转正的高清 PNG，不抢占 `/dev/video0`，不破坏官方控制台，平时自动休眠降温。
-- **并行提示 + 阿里云百炼 Agent / 视觉识别**：命中关键词瞬间同时播放启动时已预热缓存的提示音（0ms 延迟）与唤醒相机抓拍，零额外等待；自动路由至 **百炼智能体应用 API**（填 `DASHSCOPE_API_KEY` + `ALIYUN_AGENT_APP_ID`）或 **百炼 `qwen3-vl-plus` 视觉模型**（仅填 `DASHSCOPE_API_KEY`），识别机票后以「尊敬的 XX 旅客您好」播报航班号、航站楼、登机口与规范中文登机时间（默认隐藏行程起降地与座位号保护隐私）。
-- **休息室到登机口精准测距（确定性本地查表）**：内嵌 **V17 国内休息室**测距表（28 个登机口 `401–424 / 926–929` + 演示口 `H22 / 7` 与 5 个周边地标，零大模型幻觉、支持热加载自定义 `.json` / `.xlsx` 替换），识别出登机口后自动追加精确步行米数与预计步行分钟数。
-- **实体小鸭原生动作联动（`robotd` + `padd` + 大模型 Function Calling）**：直连本机 `/run/robotd.sock` 动态读取实机 **13 项官方表情**（点头、摇头、好奇、思考、大笑、生气、调皮、难过等）、**7 项身体动作技能**（翻滚、左/右脚踢、滑轮站立、装死、低头捡物、起坐切换）、**4 轴头部姿态**与**短距离行走/转向**；语音经 ASR 转写后，明确机票词走 0ms 快速通道，其余指令由大模型 Function Calling（支持百炼 `qwen-flash` 或任意 OpenAI 兼容模型如 `cn:deepseek-v4.1-flash`）动态路由，全程遵守官方 `padd` 实体手柄输入租约、HOME/力矩/策略安全闸门与有声表情回声抑制；同时支持脱离手柄的**语音两步使能/即时卸力**（口令+大模型双重防误触校验，上力前语音安全播报缓冲，卸力 0ms 急停直达）。
-- **双引擎原生 Rust TTS + Symphonia 内存解码播报（带回声抑制）**：
-  - 默认内置原生 Rust **`Edge-TTS`** 客户端（对齐 `edge-tts 7.4.2` `Sec-MS-GEC` v2 令牌协议与 403 `Date` 时钟偏移自动校准，免费免密）；
-  - 同时内置原生 Rust **阿里云 DashScope CosyVoice WebSocket** TTS 客户端（`run-task` / `continue-task` / `finish-task`，免 Python SDK，复用 `DASHSCOPE_API_KEY`）；
-  - MP3 音频由纯 Rust **`symphonia`** 直接在内存解码为 PCM16（回退 `gst-launch-1.0`）后经 `aplay -D plughw:aic3104` 播报；播报期间自动抑制 VAD 并重置神经网络状态，避免自说自听。
+---
+
+## 核心功能总览
+
+### 1. 远场降噪收音与三层智能路由
+- **HAT 硬件采集 + 实时频域降噪 + Silero ONNX VAD**：通过 ALSA（`plughw:aic3104`）提取板载右声道（`Mic3R`）16kHz 音频，自动开启 `aic3104` 硬件高通滤波（`ADC HPF`）；内置纯 Rust 256 点 STFT + Ephraim-Malah 维纳滤波实时压制舵机与风扇稳态噪声；经 `ort` 动态加载板载 `libonnxruntime.so` 运行内嵌 `silero_vad.onnx`（缺失自动回退能量 VAD），并在行走/转向时动态抬高步态抗噪门限，抑制脚步声误触发。
+- **阿里云百炼流式 ASR + 1 槽排队防丢指令**：基于 `reqwest`（`rustls`）调用 `qwen3-omni-flash` 流式 SSE 快速转写，支持 1 槽语音排队，动作执行中继续说下一句不丢失。
+- **待机静默拦截 + 25 秒唤醒连续对话窗口**：
+  - **平时待机不插嘴**：未唤醒且非显式指令的旁人/办公室闲聊（及空文本/括号元文本）在 ASR 后 **0ms 直接静默丢弃**，不调大模型也不乱报错。
+  - **喊一次连聊 25 秒**：喊「小鸭」（容错同音「小安 / 小雅 / 小丫」）零延迟播放启动预热的「在呢！」并开启 **25 秒连续对话窗口**，窗口内可自然多轮连聊无需反复喊唤醒词；说「安静 / 闭嘴 / 没事了 / 退下 / 拜拜」**0ms 立刻静默闭窗**。
+  - **0ms 本地高频直通 + 快速大模型兜底**：常见指令（转向、前进/后退、坐下/站起、跟随/过来/看着我、停下、翻滚、跳舞、你过来啊、使能/卸力）及上下文追问（「再转一点 / 再走一点 / 再来一次」）**0ms 本地直通**；复杂语义与连招由百炼 `qwen-flash`（或任意 OpenAI 兼容模型）Function Calling 路由。
+
+### 2. 自然口语对话、多轮记忆与实时张嘴对口型
+- **开口拌嘴 + 无声微表情并发联动**：支持 `reply_and_react` 以 6~24 字活泼口语回复用户并同步叠加无声微表情，保留最近 **6 轮（90s TTL）** 对话上下文；跟随或眼神追踪期间说话不打断视觉锁定。
+- **双引擎原生 Rust TTS + Symphonia 内存解码**：
+  - 默认内置原生 Rust **`Edge-TTS`**（对齐 `edge-tts 7.4.2` `Sec-MS-GEC` v2 协议与 403 时钟偏移自动校准，免费免密，支持单次动作音色/语速覆盖）；
+  - 同时内置原生 Rust **阿里云 DashScope CosyVoice WebSocket** TTS（复用 `DASHSCOPE_API_KEY`）；
+  - 纯 Rust **`symphonia`** 内存解码 MP3 为 PCM16 后经 `aplay` 播报，播报期间自动抑制 VAD 防自说自听。
+- **实时张嘴对口型**：按播报音频 RMS 音量包络实时经 `/run/padd/ai-mouth` 驱动鸭嘴同步张合，结束后自动闭嘴（未使能时自动静默跳过）。
+
+### 3. 机票视觉识别与 V17 休息室精准测距
+- **按需唤醒抓拍不抢相机（`mediad`）**：通过 `ws://127.0.0.1:8443` 申请临时唤醒租约、经 `/run/mediad/media.sock` 等待自动曝光稳定后从 `http://127.0.0.1:8080/frame` 拉取转正 PNG，不占用 `/dev/video0`，平时自动休眠降温。
+- **并行预热提示 + 云端视觉识别**：命中机票词瞬间并行播放预热提示音与相机抓拍；自动路由至 **百炼智能体应用 API** 或 **视觉大模型**（默认 `qwen3-vl-plus`，亦支持自定义 OpenAI 兼容视觉网关）。
+- **确定性本地测距与隐私播报**：内嵌 **V17 国内休息室** 30 个登机口与 5 个周边地标距离表（支持 `.json` / `.xlsx` 热替换），播报敬语、航班号、航站楼、登机口、规范中文登机时间与精确步行米数/分钟数，默认隐藏起降地与座位号保护隐私。
+
+### 4. 端侧视觉追踪、激光寻人与高帧持续跟随
+- **眼神追踪（`EyeTrack`）**：内嵌轻量 **YuNet ONNX（227KB）** 人脸检测，原地不动脚，4 轴头颈平滑锁定人脸注视，凑近触发激光 ToF 害羞互动。
+- **喊小鸭过来（`ComeToMe`）**：视觉寻人 → 转向对准 → 迈步走近，结合头顶 **VL53L5CX 8×8 激光 ToF（15Hz）** 与视觉人脸高度双保险在安全距离（~42cm）自动停步打招呼。
+- **持续跟随（`FollowMe`）**：内嵌 **RangiLyu NanoDet-Plus-m 320×320** 端侧人体背影/全身检测 + **14Hz ToF 帧间融合闭环**，支持弯道顺滑跟走、`<70ms` 贴脸急刹、近距离自动原地等待（`<= 42cm`）与迈步即刻续跟（`>= 52cm`），并支持随时语音 **0ms「停下 / 别跟了」** 急停。
+
+### 5. 全身动作联动、自定义编排与多步连招
+- **官方原生动作全接入**：直连 `/run/robotd.sock` 动态读取 **13 项官方表情**、**7 项身体技能**（翻滚、左/右脚踢、滑轮站立、装死、低头捡物、起坐切换）、**4 轴头部姿态**、**身体姿态**与**校准行走/原地转向**。
+- **5 项自定义全身编排动作**：内置平滑余弦插值关键帧编排——**鞠躬欢迎**（`bow_welcome`，附「欢迎光临！」）、**左右张望**（`look_around`）、**害羞**（`shy`）、**跳舞扭屁股**（`dance_wiggle`）、**沈腾经典「你过来啊」嘲讽**（`taunt_come_here`，原地三连勾头招手 + 同步男声对口型喊话）。
+- **多步连招编排（`run_sequence`）**：一句话顺序执行 2~8 步复合动作（如「先坐下，然后翻滚一下，然后再坐下」），坐姿接站立动作时自动插入起身衔接。
+- **安全闸门与免手柄电源控制**：全程遵守 `padd` 实体手柄优先抢断租约与 HOME/力矩/策略校验；支持同音容错的**语音两步使能**（含上力前安全语音提示）与 **0ms 紧急卸力**。
+
+### 6. 局域网 HTTP 控制接口（`:8095`）
+- 内置 `axum` 局域网控制服务，暴露抓图、语音播报、机票触发、使能/卸力、单步动作、多步连招、自然语言路由与视觉追踪等全部 **16 个 HTTP 接口**，方便跨服务与同事直接联调。
+- 完整接口参数、`tool` 清单与 `curl` / Python 联调示例请直接查看 **[docs/http-api.md](docs/http-api.md)**。
+
+---
+
+## 常用语音口令速查
+
+| 场景 | 示例口令 | 响应机制 |
+| :--- | :--- | :--- |
+| 唤醒 / 连续聊天 | 「小鸭」「小鸭，讲个笑话」「那你再猜猜」 | 0ms 回「在呢！」并开启 25s 对话窗口，窗口内免唤醒多轮连聊 |
+| 立即闭嘴 | 「安静」「闭嘴」「没事了」「退下」「别乱接话」 | 0ms 立即关闭对话窗口，静默不回嘴 |
+| 机票识别 | 「帮我看下机票」「查登机口」「扫一下登机牌」 | 0ms 触发抓拍 → 视觉识别 → V17 测距 → 对口型播报 |
+| 行走与微调 | 「往前走两步」「向右转」「向后转」「再转一点」「再来一次」 | 0ms 本地直通，支持 20s 内上下文追控微调 |
+| 视觉追踪与跟随 | 「看着我」「过来找我」「跟着我走」「别跟了 / 停下」 | 0ms 启停 `EyeTrack` / `ComeToMe` / `FollowMe` |
+| 特色动作与连招 | 「鞠躬欢迎」「跳舞扭屁股」「你过来啊」「先坐下再翻滚再坐下」 | 自定义全身编排 / `run_sequence` 自动起坐衔接 |
+| 免手柄使能 / 卸力 | 「小鸭使能 / 小鸭启动」「小鸭卸力 / 取消使能」 | 双保险两步上力归位（含同音容错）/ 0ms 急停断力矩 |
 
 ---
 
@@ -29,23 +72,23 @@
 
 ```mermaid
 flowchart TD
-    subgraph S1["① 感知输入、实时降噪与意图路由"]
-        Mic["HAT 麦克风 + STFT 降噪 + Silero VAD<br/>右声道 HPF · 维纳滤波压噪 · 远场收音"]
-        ASR["阿里云百炼 ASR<br/>qwen3-omni-flash 热词转写"]
-        HTTP["局域网 HTTP :8095<br/>/trigger · /robot/* · /robot/track/*"]
-        Router(["双层意图路由<br/>0ms 快捷急停 / 机票词 + Function Calling（deepseek-v4.1-flash）"])
+    subgraph S1["① 感知输入、实时降噪与三层路由"]
+        Mic["HAT 麦克风 + STFT 降噪 + Silero VAD<br/>右声道 HPF · 维纳滤波压噪 · 行走步态动态抗噪门限"]
+        ASR["阿里云百炼 ASR<br/>qwen3-omni-flash 转写 · 1 槽排队防丢指令"]
+        HTTP["局域网 HTTP :8095<br/>/frame · /speak · /trigger · /robot/* · /robot/track/*"]
+        Router(["三层意图路由（0ms 拦截直通 + 快速大模型）<br/>待机静默拦截 · 25s 唤醒对话窗口 · 0ms 高频/追问直通 · qwen-flash 多轮路由"])
     end
 
     subgraph S2["② 四大业务编排通道"]
-        Ticket["机票视觉识别<br/>mediad 抓拍 → 视觉模型<br/>隐私话术 + V17 测距查表"]
+        Ticket["机票视觉识别<br/>mediad 按需抓拍 → 视觉模型<br/>隐私话术 + V17 测距查表"]
         Custom["自定义全身编排 & 多步连招<br/>鞠躬欢迎 · 跳舞 · 张望 · 害羞 · 你过来啊<br/>run_sequence 自动起坐衔接"]
-        Track["视觉追踪与激光寻人<br/>YuNet 人脸检测 · 眼神追踪 EyeTrack<br/>喊小鸭过来 · 8×8 ToF 安全刹车"]
-        Native["官方动作 · 使能 · 聊天附和<br/>13 表情 / 7 技能 · 脱离手柄使能 / 卸力<br/>chat_react 日常聊天无声微表情"]
+        Track["视觉追踪、寻人与持续跟随<br/>YuNet 人脸（眼神追踪 / 过来找我）<br/>NanoDet-Plus-m 320 人体 + 14Hz ToF 持续跟随"]
+        Native["自然对话 · 官方动作 · 使能控制<br/>reply_and_react 开口拌嘴 + 6 轮记忆 + 预热「在呢！」<br/>13 表情 / 7 技能 · 同音使能 / 0ms 急停卸力"]
     end
 
     subgraph S3["③ 安全闸门与双路同步输出"]
         Speech["语音播报 + 实时张嘴对口型<br/>Edge-TTS（单次音色覆盖）/ CosyVoice<br/>RMS 音量包络驱动鸭嘴 · 播报抑制收音"]
-        Gate["ActionGate 安全闸门 + 传感器租约<br/>HOME / 力矩校验 · padd 手柄优先抢断<br/>/run/padd/ai-input & ai-mouth · tofd 15Hz"]
+        Gate["ActionGate 安全闸门 + 传感器租约<br/>HOME / 力矩校验 · padd 动态租约与手柄抢断<br/>/run/padd/ai-input & ai-mouth · tofd 15Hz"]
     end
 
     RobotD(["robotd 实体驱动（/run/robotd.sock）<br/>全身舵机 · 头部 4 轴 · 鸭嘴同步 · 步态与技能执行"])
@@ -55,11 +98,12 @@ flowchart TD
 
     Router -- "机票词 / scan_ticket" --> Ticket
     Router -- "自定义动作 / 连招" --> Custom
-    Router -- "看着我 / 过来找我" --> Track
-    Router -- "表情 / 使能 / 聊天" --> Native
+    Router -- "看着我 / 过来 / 跟着我" --> Track
+    Router -- "唤醒对话 / 动作 / 使能" --> Native
 
     Ticket --> Speech
     Custom -. "欢迎 / 嘲讽台词" .-> Speech
+    Native -. "口语回复 / 唤醒应答" .-> Speech
     Custom --> Gate
     Track --> Gate
     Native --> Gate
@@ -108,34 +152,42 @@ microduck-ticket-assistant/
 ├── Cargo.toml                        # Rust 工程清单（纯 Rust TLS + ort load-dynamic + symphonia）
 ├── Cargo.lock
 ├── .cargo/config.toml                # `cargo board` 交叉编译别名（aarch64-unknown-linux-gnu.2.31）
+├── .github/workflows/
+│   ├── ci.yml                        # CI：密钥防泄漏 + Clippy / Tests + ARM64 交叉编译校验
+│   └── release.yml                   # Tag 发布自动构建 ARM64 压缩包与 GitHub Release
 ├── .env.example                      # 环境变量模板（复制到鸭子 .env 填写密钥，严禁提交真实密钥）
 ├── .gitignore                        # 忽略 target / .env / config.json / 测试 PDF
-├── config.example.json               # 完整配置模板（音频 VAD / 相机 AE / 百炼 / ASR / TTS / 休息室 / HTTP）
+├── config.example.json               # 完整配置模板（音频 VAD / 相机 AE / 百炼 / ASR / TTS / 休息室 / 机器人 / HTTP）
 ├── deploy.sh                         # 一键交叉编译 ARM64 单二进制并部署安装开机自启服务
 ├── ticket-assistant.service          # systemd 开机自启服务模板（含单线程降温配置）
 ├── assets/
 │   ├── lounge_distances.json         # 内嵌 V17 国内休息室登机口与地标测距数据（含 H22 / 7 演示数据）
-│   └── silero_vad.onnx               # 内嵌官方 Silero VAD ONNX 模型
+│   ├── silero_vad.onnx               # 内嵌官方 Silero VAD ONNX 模型
+│   ├── face_detection_yunet_2023mar.onnx  # 内嵌 OpenCV YuNet 实时人脸检测模型（227KB）
+│   └── nanodet_plus_m_320.onnx       # 内嵌 NanoDet-Plus-m 320×320 轻量人体检测模型
 ├── docs/
 │   ├── architecture-flow.mmd         # 端到端流程图 Mermaid 源码
-│   └── architecture-flow.svg         # 端到端流程图矢量渲染图
+│   ├── architecture-flow.svg         # 端到端流程图矢量渲染图
+│   └── http-api.md                   # 完整对外 HTTP 接口与全部 tool 调用文档
 ├── src/
 │   ├── lib.rs                        # 库根模块
 │   ├── main.rs                       # CLI 入口（run / scan / speak / test-mic / test-camera）
-│   ├── config.rs                     # 配置模型（.env + JSON + 环境变量覆盖，与旧版 100% 兼容）
+│   ├── config.rs                     # 配置模型（.env + JSON + 环境变量覆盖）
 │   ├── lounge.rs                     # V17 休息室测距查表与步行时间估算（内嵌 JSON + 外部 JSON / XLSX）
-│   ├── pipeline.rs                   # tokio 核心编排（VAD -> ASR -> 机票识别 / 大模型动作路由 -> TTS）
+│   ├── pipeline.rs                   # tokio 核心编排（降噪收音 -> 三层路由/25s 对话窗 -> 识别/对话/动作/追踪 -> 对口型播报）
 │   ├── robot/
-│   │   ├── mod.rs                    # robotd Unix Socket RPC + padd 输入/嘴巴租约 + ActionGate + 连招编排 + 对口型
+│   │   ├── mod.rs                    # robotd RPC + padd 动态租约 + ActionGate + 连招 + 对口型 + 0ms 直通与唤醒/闭窗判定
 │   │   ├── choreography.rs           # 自定义平滑关键帧编排动作（鞠躬欢迎 / 左右张望 / 害羞 / 跳舞扭屁股 / 嘲讽·你过来啊）
-│   │   ├── tracker.rs                # 视觉伺服引擎：眼神追踪 EyeTrack + 喊小鸭过来 ComeToMe（ToF + 视觉双保险刹车）
-│   │   └── router.rs                 # OpenAI 兼容 Function Calling 语音动作路由器（qwen-flash / deepseek 等）
+│   │   ├── tracker.rs                # 视觉伺服引擎：眼神追踪 EyeTrack + 寻人过来 ComeToMe + 14Hz ToF 融合持续跟随 FollowMe
+│   │   └── router.rs                 # OpenAI 兼容 Function Calling 语音动作路由器（qwen-flash / deepseek 等 + 多轮记忆）
 │   ├── vision/
-│   │   └── face.rs                   # 内嵌 YuNet ONNX (227KB) 本地实时人脸检测与目标平滑锁定
-│   ├── server.rs                     # axum 局域网 HTTP 控制与调试接口 (:8095，含 /robot/track/*)
+│   │   ├── mod.rs                    # 视觉检测模块导出
+│   │   ├── face.rs                   # 内嵌 YuNet ONNX 本地实时人脸检测与目标平滑锁定
+│   │   └── person.rs                 # 内嵌 NanoDet-Plus-m 320×320 本地人体检测与防切换目标粘滞锁定
+│   ├── server.rs                     # axum 局域网 HTTP 控制与调试接口 (:8095，共 16 个路由)
 │   ├── hardware/
-│   │   ├── denoise.rs                # 纯 Rust 256 点 STFT + Ephraim-Malah 维纳滤波实时降噪（压制舵机/风扇稳态噪声）
-│   │   ├── microphone.rs             # HAT 右声道双通道 HPF 采集 + 实时频域降噪 + Silero VAD + 回声抑制
+│   │   ├── denoise.rs                # 纯 Rust 256 点 STFT + Ephraim-Malah 维纳滤波实时降噪
+│   │   ├── microphone.rs             # HAT 右声道 HPF 采集 + 实时降噪 + Silero VAD + 步态动态门限 + 回声抑制
 │   │   ├── speaker.rs                # Symphonia MP3 内存解码 + aplay 播放 + 柔音提示音合成
 │   │   ├── tof.rs                    # 头部 VL53L5CX 8×8 激光 ToF 测距流客户端 (/run/tofd/tof.sock, 15Hz)
 │   │   └── camera.rs                 # mediad 按需唤醒租约 + media.sock 原始 UYVY 高速取帧 + 转正 PNG 抓拍
@@ -144,13 +196,13 @@ microduck-ticket-assistant/
 │   │   └── aliyun.rs                 # 阿里云百炼 qwen3-omni-flash 流式 SSE 语音转写
 │   ├── agent/
 │   │   ├── mod.rs                    # FlightTicketInfo、format_spoken_time 与隐私语音话术格式化
-│   │   └── aliyun.rs                 # 百炼智能体 App API / qwen3-vl-plus / 占位模式自动路由
+│   │   └── aliyun.rs                 # 百炼智能体 App API / qwen3-vl-plus / 自定义视觉网关自动路由
 │   └── tts/
-│       ├── mod.rs                    # TTSEngine trait 与离线 mock 提示音
+│       ├── mod.rs                    # TTSEngine trait、TTSOptions 单次音色覆盖与离线 mock
 │       ├── edge.rs                   # 原生 Rust Edge-TTS（对齐 7.4.2 Sec-MS-GEC v2 协议，默认免密）
 │       └── aliyun.rs                 # 原生 Rust 阿里云 DashScope CosyVoice WebSocket TTS
 └── tests/
-    └── pipeline_integration.rs       # 端到端集成测试（关键词门控 / 并行缓存 / HTTP :8095 / XLSX 解析）
+    └── pipeline_integration.rs       # 端到端集成测试（待机静默 / 25s 对话窗 / 多轮记忆 / 对口型 / 语音直通 / HTTP :8095）
 ```
 
 ---
@@ -197,31 +249,31 @@ ssh radxa@192.168.0.103 'sudo systemctl restart ticket-assistant && systemctl st
 
 ## 查看日志与局域网控制接口
 
-服务常驻运行在鸭子 `:8095` 端口，无需写代码即可在终端或浏览器调试：
+服务常驻运行在鸭子 `:8095` 端口，完整接口规范、参数范围与全部 `tool` 列表请参阅 **[docs/http-api.md](docs/http-api.md)**。
 
 ### 实时查看运行日志
 ```bash
-# 实时滚动查看 VAD 收音、语音转写、百炼视觉识别与 TTS 播报日志
+# 实时滚动查看 VAD 收音、语音转写、意图路由、视觉追踪与 TTS 播报日志
 ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -f"
 
 # 查看最近 50 条日志
 ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 ```
 
-### HTTP 控制与诊断接口（浏览器 / `curl`）
-| 接口 | 说明 | 示例 |
-|---|---|---|
-| `GET /health` | 实时状态、麦克风底噪/Silero 概率、最近转写与识别结果 | `http://192.168.0.103:8095/health` |
-| `POST /trigger` | 手动触发一次拍照识别并播报（支持 `{"demo": true}`） | `curl -X POST http://192.168.0.103:8095/trigger -H 'Content-Type: application/json' -d '{}'` |
-| `POST /speak` | 让鸭子直接播报一段指定中文 | `curl -X POST http://192.168.0.103:8095/speak -H 'Content-Type: application/json' -d '{"text":"请对准登机牌"}'` |
-| `GET /frame` | 查看鸭子最近一次拍到的转正 PNG 照片 | `http://192.168.0.103:8095/frame` |
-| `GET /audio/latest` | 下载鸭子最近捕获的一段人声 WAV | `http://192.168.0.103:8095/audio/latest` |
-| `GET /robot/status` | 查询 `robotd` 连接状态、HOME/力矩就绪度、电量、已加载的 13 项表情与 7 项技能清单 | `http://192.168.0.103:8095/robot/status` |
-| `POST /robot/voice-route` | 测试大模型语音动作路由（`execute: false` 为安全演练不触发舵机） | `curl -X POST http://192.168.0.103:8095/robot/voice-route -H 'Content-Type: application/json' -d '{"text":"往前走两步","execute":false}'` |
-| `POST /robot/action` | 通过安全闸门直接触发单个机器人动作工具 | `curl -X POST http://192.168.0.103:8095/robot/action -H 'Content-Type: application/json' -d '{"tool":"express_emotion","arguments":{"emotion":"yes"}}'` |
-| `POST /robot/sequence` | 顺序执行多步动作连招（最多 8 步，自动衔接起坐姿态与停顿） | `curl -X POST http://192.168.0.103:8095/robot/sequence -H 'Content-Type: application/json' -d '{"steps":[{"tool":"sit_down"},{"tool":"perform_skill","arguments":{"skill":"roulade"}},{"tool":"sit_down"}]}'` |
-| `POST /robot/enable` / `POST /robot/relax` | 脱离手柄一键两步使能（`robot.init` 回 HOME + `robot.enable` 开策略）与即时急停卸力（`robot.relax`） | `curl -X POST http://192.168.0.103:8095/robot/enable` |
-| `POST /robot/home` | 单步仅执行 `robot.init` 回 HOME（不开启行走策略） | `curl -X POST http://192.168.0.103:8095/robot/home` |
+### 常用 HTTP 接口速览（浏览器 / `curl`）
+| 接口 | 说明 |
+|---|---|
+| `GET /health` | 实时状态、麦克风底噪/Silero 概率、最近转写与识别结果 |
+| `GET /frame` | 自动唤醒头部相机并等待自动曝光稳定，返回转正 PNG（`720×1280`） |
+| `GET /audio/latest` | 下载鸭子最近捕获的一段人声 WAV |
+| `POST /speak` | 让鸭子直接播报指定中文（自动联动张嘴对口型与回声抑制） |
+| `POST /trigger` | 手动触发一次拍照识别并播报（支持 `{"demo": true}`） |
+| `GET /robot/status` | 查询就绪度、电量、CPU 温度、25s 对话窗口、动作目录与追踪状态 |
+| `POST /robot/action` | 通过安全闸门直接触发单个机器人动作工具（行走/抬头/表情/技能/编排等） |
+| `POST /robot/sequence` | 顺序执行 1~8 步多步动作连招（自动衔接坐站姿态与停顿） |
+| `POST /robot/voice-route` | 测试或执行中文自然语言路由（`execute: false` 仅预览不触发舵机） |
+| `POST /robot/enable` / `POST /robot/relax` / `POST /robot/home` | 免手柄两步使能、紧急卸力与单步回 HOME |
+| `GET /robot/track/status` / `POST /robot/track/start` / `POST /robot/track/stop` | 视觉追踪状态查询与启停（`mode`: `eye` / `come` / `follow`） |
 
 ### 鸭子本机 CLI 单项测试命令
 ```bash
@@ -247,36 +299,35 @@ ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `audio.vad_backend` | `"auto"` | `"auto"` 优先动态加载板载 `libonnxruntime.so` 运行 Silero VAD，缺失时回退 `"energy"` |
-| `audio.vad_model_path` | `""` | 留空使用二进制内嵌的 `silero_vad.onnx`；也可指定外部模型文件路径 |
-| `audio.vad_speech_prob_start` | `0.60` | Silero 起录人声概率阈值（真实人声约 0.98，敲键盘/纸张约 0.01） |
+| `audio.vad_speech_prob_start` | `0.40` | Silero 起录人声概率阈值（行走时自动动态抬高以抑制脚步声） |
 | `audio.vad_silence_ms` | `750` | 说完停顿多少毫秒结束收音（兼顾「小鸭，向右转」自然停顿不断句） |
-| `audio.mic_pga_volume` | `74` | `aic3104` 硬件麦克风增益（0–119，74 约 +37 dB） |
-| `voice_ack_cue_enabled` | `false` | 捕获人声送转写时是否轻响 95ms “叮”提示音（默认关闭，按需开启） |
-| `voice_ack_cue_volume` | `0.12` | 提示音音量（建议 `0.05`–`0.30`） |
+| `audio.mic_pga_volume` | `82` | `aic3104` 硬件麦克风增益（0–119，82 约 +41 dB，优化远场收音） |
+| `voice_ack_cue_enabled` | `false` | 捕获人声送转写时是否轻响 95ms 提示音（默认关闭，按需开启） |
 | `camera.ae_settle_limit_s` | `2.5` | 相机冷启动曝光稳定等待上限（秒） |
-| `asr.keyword_required` | `true` | 是否启用关键词门控（`false` 时任意人声直接触发拍照） |
+| `asr.keyword_required` | `true` | 是否启用关键词/意图门控（`false` 时任意人声直接触发拍照） |
 | `lounge.current_lounge` | `"V17"` | 当前休息室 ID（内置 V17 国内休息室 30 个登机口含 `H22`/`7` 演示数据） |
 | `lounge.data_path` | `""` | 留空用内嵌 JSON；也可指定自定义 `.json` / `.xlsx` 测距表路径 |
-| `lounge.walk_speed_m_per_min` | `75.0` | 步行时间估算速度（米/分钟） |
 | `tts.provider` | `"edge"` | `"edge"`（免密原生客户端）或 `"aliyun"`（DashScope CosyVoice 原生 WS 客户端） |
-| `robot.enabled` | `true` | 是否启用本机 `robotd` 动作联动与语音大模型动作路由 |
-| `robot.router_model` | `"qwen-flash"` | 动作路由大模型（支持 `ROBOT_ROUTER_ENDPOINT` + `ROBOT_ROUTER_API_KEY` 对接独立 OpenAI 兼容网关，如 `cn:deepseek-v4.1-flash`） |
-| `robot.padd_lease_enabled` | `true` | 是否遵守 `/run/padd/ai-input` 与 `/run/padd/ai-mouth` 实体手柄租约（实体手柄操作可随时抢断） |
-| `robot.speech_mouth_enabled` | `true` | 播报机票与语音提示时是否按实时音频音量包络驱动鸭嘴同步张合对口型（未使能时自动静默跳过） |
-| `robot.speak_on_denied` | `true` | 未回 HOME 或动作被安全闸门拦截时，是否语音礼貌提示原因 |
-| `robot.allow_voice_enable` | `true` | 是否允许语音明确口令脱离手柄执行两步使能（含双重防误触校验与上力前语音安全提示） |
-| `robot.chat_react_enabled` | `true` | 正常聊天时自动用轻微官方表情（思考/好奇/调皮/点头等）附和人类（未使能时静默不打扰，带冷却节流） |
-| `robot.chat_react_silent` | `false` | `true` 时聊天附和仅做无声头部微表情（不发小鸭音效） |
-| `robot.chat_react_cooldown_s` | `6.0` | 两次聊天附和微表情之间的最小冷却间隔（秒） |
+| `robot.router_model` | `"qwen-flash"` | 动作路由大模型（支持 `ROBOT_ROUTER_ENDPOINT` + `ROBOT_ROUTER_API_KEY` 对接独立 OpenAI 兼容网关） |
+| `robot.chat_reply_enabled` | `true` | 是否开启 `reply_and_react` 自然口语回复与并发无声微表情 |
+| `robot.chat_wake_required` | `true` | 待机静默开关：`true` 时闲聊需先唤醒或在连续对话窗口内，防止办公室乱接话 |
+| `robot.chat_window_s` | `25.0` | 唤醒后免重复喊「小鸭」的连续对话窗口时长（秒），每轮有效交互自动续期 |
+| `robot.wake_ack_text` | `"在呢！"` | 启动预热缓存的纯唤醒应答语（留空关闭） |
+| `robot.context_turns` / `context_ttl_s` | `6` / `90.0` | 多轮对话记忆上限轮数与过期秒数 |
+| `robot.padd_lease_enabled` | `true` | 是否遵守 `/run/padd/ai-input` 与 `/run/padd/ai-mouth` 实体手柄租约（手柄随时抢断） |
+| `robot.speech_mouth_enabled` | `true` | 播报语音时是否按实时音频音量包络驱动鸭嘴同步张合对口型 |
+| `robot.allow_voice_enable` | `true` | 是否允许语音明确口令脱离手柄执行两步使能（含同音容错与防误触校验） |
+| `robot.follow_hold_tof_mm` / `follow_resume_tof_mm` | `420.0` / `520.0` | 持续跟随的激光 ToF 原地停步距离与续跟起步距离（毫米） |
+| `robot.follow_person_threshold` | `0.35` | `NanoDet-Plus-m 320×320` 人体检测置信度阈值 |
 
 ---
 
 ## 硬件适配要点（Radxa ZERO 3W + HAT）
 
-1. **HAT 音频芯片（`TLV320AIC3104`）**：板载麦克风仅连接在 **右声道（`Mic3R`）**，左声道为静音。程序以双声道录制后自动提取纯右声道并开启硬件 `ADC HPF (0.0045xFs)`，同时避免启动直流台阶与 6 dB 混音衰减。
-2. **复用官方 `libonnxruntime.so`**：采用与鸭子官方 `robotd` 相同的 `ort` (`load-dynamic`) + `libloading` 预探测策略，交叉编译无需目标端 C++ 运行时库，板端单线程运行官方 Silero ONNX 模型。
-3. **与 `mediad` 共存不冲突**：绝不直接打开 `/dev/video0`，而是复用 `mediad` 的本机 WebSocket 信令与 HTTP `/frame` 输出，保证官方页面实时预览正常且空闲自动休眠。
-4. **ARM64 CPU 降温控制**：`ticket-assistant.service` 配置了 `OMP_NUM_THREADS=1`、`OMP_WAIT_POLICY=PASSIVE`，同时 ONNX Runtime 会话内部强制 `intra_threads=1` / `inter_threads=1`，防止多线程忙等发热。
+1. **HAT 音频芯片（`TLV320AIC3104`）**：板载麦克风仅连接在 **右声道（`Mic3R`）**，左声道为静音。程序以双声道录制后自动提取纯右声道并开启硬件 `ADC HPF (0.0045xFs)`，再经纯 Rust 维纳滤波降噪，兼顾远场灵敏度与舵机/风扇抗噪。
+2. **复用官方 `libonnxruntime.so`**：采用与鸭子官方 `robotd` 相同的 `ort` (`load-dynamic`) + `libloading` 预探测策略，无需目标端 C++ 运行时库，单进程动态加载运行 Silero VAD、YuNet 人脸检测与 NanoDet-Plus-m 人体检测三个端侧模型。
+3. **与 `mediad` 共存不冲突**：绝不直接打开 `/dev/video0`，而是复用 `mediad` 的本机 WebSocket 唤醒租约、`/run/mediad/media.sock` 原始 UYVY 高速帧流与 HTTP `/frame` 输出，保证官方页面实时预览正常且空闲自动休眠。
+4. **ARM64 CPU 降温控制**：`ticket-assistant.service` 配置了 `OMP_NUM_THREADS=1`、`OMP_WAIT_POLICY=PASSIVE`，配合 NanoDet-Plus-m 320×320 轻量化模型与 110ms 视觉节拍控制，避免板卡长时间持续跟随过热降频。
 
 ---
 
