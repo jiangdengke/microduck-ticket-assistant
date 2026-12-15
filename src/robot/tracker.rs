@@ -684,8 +684,8 @@ impl VisualTracker {
 
         let cfg = self.gate.config().clone();
         let max_dur = Duration::from_secs_f64(cfg.follow_me_max_s.max(10.0));
-        let hold_mm = cfg.follow_hold_tof_mm.clamp(350.0, 900.0);
-        let resume_mm = cfg.follow_resume_tof_mm.max(hold_mm + 90.0);
+        let hold_mm = cfg.follow_hold_tof_mm.clamp(350.0, 2000.0);
+        let resume_mm = cfg.follow_resume_tof_mm.max(hold_mm + 100.0);
 
         let mut lease = match self
             .gate
@@ -761,7 +761,7 @@ impl VisualTracker {
                             if vx > 0.05
                                 && let Some(fg) = snap.foreground_target()
                                 && fg.cell_count >= 4
-                                && fg.distance_mm <= 1600.0
+                                && fg.distance_mm <= 2100.0
                             {
                                 let tof_ex = fg.cx as f64 - 0.5;
                                 let tof_vyaw =
@@ -894,7 +894,7 @@ impl VisualTracker {
             } else if recent_vision
                 && let Some(fg) = tof_target
                 && fg.cell_count >= 4
-                && fg.distance_mm <= 1650.0
+                && fg.distance_mm <= 2100.0
             {
                 let dist = tof_front_mm
                     .map(|f| f.min(fg.distance_mm))
@@ -972,7 +972,7 @@ impl VisualTracker {
                         // Decisive forward stride (within velstand trained 0.40 m/s limit) +
                         // curved walking up to ±45° so gentle steering never stalls into in-place shuffling!
                         let base_speed = match dist_mm {
-                            Some(d) if d >= 1000.0 => 0.36,
+                            Some(d) if d >= resume_mm + 350.0 => 0.36,
                             Some(d) if d >= resume_mm => 0.30,
                             Some(_) => 0.22,
                             None => {
@@ -1435,9 +1435,9 @@ mod tests {
         fn detect_uyvy(&mut self, _: &RawUyvyFrame) -> Result<Vec<PersonDetection>, String> {
             self.step += 1;
             match self.step {
-                // Phase 1: user stands close (400mm) -> FollowMe must HOLD without exiting!
+                // Phase 1: user stands within 1.0m hold threshold (920mm <= 1000mm) -> FollowMe must HOLD without exiting!
                 1..=3 => {
-                    *self.tof.dist_mm.lock().unwrap() = 400;
+                    *self.tof.dist_mm.lock().unwrap() = 920;
                     Ok(vec![PersonDetection {
                         cx: 0.50,
                         cy: 0.52,
@@ -1446,10 +1446,10 @@ mod tests {
                         score: 0.88,
                     }])
                 }
-                // Phase 2: user turns around & walks away (760mm) even with wide portrait silhouette (w=0.66)
+                // Phase 2: user turns around & walks away (1250mm >= 1150mm) even with wide portrait silhouette (w=0.66)
                 // -> FollowMe must trust laser ToF and immediately resume brisk walking!
                 4..=7 => {
-                    *self.tof.dist_mm.lock().unwrap() = 760;
+                    *self.tof.dist_mm.lock().unwrap() = 1250;
                     Ok(vec![PersonDetection {
                         cx: 0.52,
                         cy: 0.48,
@@ -1458,9 +1458,9 @@ mod tests {
                         score: 0.85,
                     }])
                 }
-                // Phase 3: close legs-only frames where YOLOX returns empty -> 8x8 ToF legs keeps following!
+                // Phase 3: close legs-only frames where detector returns empty -> 8x8 ToF legs keeps following!
                 _ => {
-                    *self.tof.dist_mm.lock().unwrap() = 860;
+                    *self.tof.dist_mm.lock().unwrap() = 1350;
                     Ok(vec![])
                 }
             }
@@ -1476,14 +1476,14 @@ mod tests {
             RobotConfig {
                 padd_lease_enabled: false,
                 follow_me_max_s: 15.0,
-                follow_hold_tof_mm: 500.0,
-                follow_resume_tof_mm: 660.0,
+                follow_hold_tof_mm: 1000.0,
+                follow_resume_tof_mm: 1150.0,
                 ..Default::default()
             },
             rpc.clone(),
         ));
         let tof = Arc::new(MockTof {
-            dist_mm: StdMutex::new(400),
+            dist_mm: StdMutex::new(920),
         });
         let tof_for_det = Arc::clone(&tof);
 
@@ -1523,7 +1523,7 @@ mod tests {
             tracker.is_active(),
             "FollowMe must NOT exit on close proximity like ComeToMe"
         );
-        assert!(saw_hold, "FollowMe should pause in following_hold at 400mm");
+        assert!(saw_hold, "FollowMe should pause in following_hold at 920mm (<= 1000mm)");
         assert!(
             saw_tof_legs,
             "FollowMe should seamlessly track via 8x8 ToF legs fallback when visual box drops"

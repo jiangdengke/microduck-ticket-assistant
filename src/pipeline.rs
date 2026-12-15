@@ -152,6 +152,7 @@ pub struct TicketAssistantPipeline {
     last_trigger_mono: StdMutex<Option<Instant>>,
     last_chat_react_mono: StdMutex<Option<Instant>>,
     last_wake_ack_mono: StdMutex<Option<Instant>>,
+    last_listening_head_mono: StdMutex<Option<Instant>>,
     chat_window_until: StdMutex<Option<Instant>>,
     conversation_history: StdMutex<VecDeque<ConversationTurn>>,
     started: AtomicBool,
@@ -300,6 +301,7 @@ impl TicketAssistantPipeline {
             last_trigger_mono: StdMutex::new(None),
             last_chat_react_mono: StdMutex::new(None),
             last_wake_ack_mono: StdMutex::new(None),
+            last_listening_head_mono: StdMutex::new(None),
             chat_window_until: StdMutex::new(None),
             conversation_history: StdMutex::new(VecDeque::new()),
             started: AtomicBool::new(false),
@@ -330,6 +332,17 @@ impl TicketAssistantPipeline {
                 });
             }
         }));
+        if self.robot_gate.is_some() && self.config.robot.listening_head_up_enabled {
+            let weak_start = Arc::downgrade(self);
+            let rt_start = tokio::runtime::Handle::current();
+            self.microphone.set_on_speech_start(Arc::new(move || {
+                if let Some(pipe) = weak_start.upgrade() {
+                    rt_start.spawn(async move {
+                        pipe.ensure_listening_head_up(false).await;
+                    });
+                }
+            }));
+        }
 
         if enable_microphone {
             self.microphone
@@ -337,6 +350,12 @@ impl TicketAssistantPipeline {
                 .await
                 .map_err(|e| PipelineError::Failed(e.to_string()))?;
             self.set_phase("listening");
+            if self.robot_gate.is_some() && self.config.robot.listening_head_up_enabled {
+                let pipe = Arc::clone(self);
+                tokio::spawn(async move {
+                    pipe.ensure_listening_head_up(true).await;
+                });
+            }
         } else {
             self.set_phase("idle");
         }
@@ -593,13 +612,14 @@ impl TicketAssistantPipeline {
                 (TrackMode::FollowMe, TrackOutcome::NotFound) => Some("跟丢啦，找不到你了。"),
                 _ => None,
             };
-            if let Some(line) = speech {
-                rt.spawn(async move {
-                    if let Err(e) = pipe.speak_text(line).await {
-                        debug!("视觉追踪状态播报失败: {e}");
-                    }
-                });
-            }
+            rt.spawn(async move {
+                pipe.ensure_listening_head_up(true).await;
+                if let Some(line) = speech
+                    && let Err(e) = pipe.speak_text(line).await
+                {
+                    debug!("视觉追踪状态播报失败: {e}");
+                }
+            });
         });
 
         let st = tracker.start(mode, Some(on_done)).await?;
@@ -628,6 +648,9 @@ impl TicketAssistantPipeline {
             Some(t) => t.stop(reason).await,
             None => false,
         };
+        if stopped {
+            self.ensure_listening_head_up(true).await;
+        }
         let rec = ActionExecutionRecord {
             tool: "stop_tracking".into(),
             arguments: json!({ "reason": reason, "was_active": stopped }),
@@ -1104,6 +1127,9 @@ impl TicketAssistantPipeline {
         let prev_phase = self.get_phase();
         self.set_phase("enabling");
         let res = gate.enable_motion().await;
+        if res.is_ok() {
+            self.ensure_listening_head_up(true).await;
+        }
         let record = match &res {
             Ok(rec) => rec.clone(),
             Err(e) => ActionExecutionRecord {
@@ -1281,6 +1307,32 @@ impl TicketAssistantPipeline {
         }
     }
 
+    async fn ensure_listening_head_up_with_roll(&self, force: bool, roll_rad: f64) {
+        if !self.config.robot.listening_head_up_enabled || self.is_tracking_active() {
+            return;
+        }
+        let Some(gate) = &self.robot_gate else {
+            return;
+        };
+        if !force
+            && roll_rad.abs() < 1e-3
+            && let Ok(slot) = self.last_listening_head_mono.lock()
+            && let Some(prev) = *slot
+            && prev.elapsed() < Duration::from_millis(2500)
+        {
+            return;
+        }
+        if gate.apply_listening_head_pose_with_roll(roll_rad).await
+            && let Ok(mut slot) = self.last_listening_head_mono.lock()
+        {
+            *slot = Some(Instant::now());
+        }
+    }
+
+    async fn ensure_listening_head_up(&self, force: bool) {
+        self.ensure_listening_head_up_with_roll(force, 0.0).await;
+    }
+
     fn chat_window_remaining_s(&self) -> f64 {
         let now = Instant::now();
         self.chat_window_until
@@ -1402,9 +1454,48 @@ impl TicketAssistantPipeline {
         self.record_turn(transcript, &summary);
 
         // During active tracking (EyeTrack / FollowMe), keep visual lock uninterrupted and
-        // speak with real-time beak lip-sync! When idle and motion-ready, pair a silent
-        // head/body micro-expression concurrently with spoken lip-sync!
+        // speak with real-time beak lip-sync!
+        // When `listening_head_up_enabled` is true, keep the head lifted UP looking at the speaker
+        // throughout the entire spoken reply (optionally with a cute upward-looking head_roll tilt)
+        // instead of letting `robotd` built-in `emotion_silent_*` drag the head down to neutral!
         if !self.is_tracking_active()
+            && self.config.robot.listening_head_up_enabled
+            && gate.readiness().await.motion_ready
+        {
+            let roll_rad = match emotion.as_deref() {
+                Some("curious" | "mmh") => -0.22,
+                Some("excited" | "laugh" | "mock") => 0.18,
+                Some("sad" | "defiant") => 0.22,
+                _ => 0.0,
+            };
+            let (tts_res, _) = tokio::join!(
+                self.tts.synthesize(&speech),
+                self.ensure_listening_head_up_with_roll(true, roll_rad),
+            );
+            match tts_res {
+                Ok(audio) => {
+                    let prev_phase = self.get_phase();
+                    self.set_phase("speaking");
+                    self.microphone.begin_suppress();
+                    if let Err(e) = self.play_tts_with_lip_sync(&audio).await {
+                        debug!("口语对话播报失败: {e}");
+                    }
+                    self.microphone.end_suppress(None);
+                    let next_phase = if self.microphone.is_running() {
+                        "listening".into()
+                    } else if prev_phase != "speaking" {
+                        prev_phase
+                    } else {
+                        "idle".into()
+                    };
+                    self.set_phase(&next_phase);
+                }
+                Err(e) => debug!("口语对话 TTS 合成失败: {e}"),
+            }
+            if roll_rad.abs() > 1e-3 {
+                self.ensure_listening_head_up(true).await;
+            }
+        } else if !self.is_tracking_active()
             && let Some(em) = emotion.as_deref()
             && gate.readiness().await.motion_ready
         {
@@ -1443,11 +1534,11 @@ impl TicketAssistantPipeline {
         self.set_phase("speaking");
         self.microphone.begin_suppress();
         let res = async {
-            let audio = self
-                .tts
-                .synthesize(&cleaned)
-                .await
-                .map_err(|e| PipelineError::Failed(e.to_string()))?;
+            let (tts_res, _) = tokio::join!(
+                self.tts.synthesize(&cleaned),
+                self.ensure_listening_head_up(true),
+            );
+            let audio = tts_res.map_err(|e| PipelineError::Failed(e.to_string()))?;
             self.play_tts_with_lip_sync(&audio)
                 .await
                 .map_err(PipelineError::Failed)
@@ -1486,7 +1577,11 @@ impl TicketAssistantPipeline {
     }
 
     async fn play_cached_prompt(&self, text: &str) -> Result<(), String> {
-        let Some(audio) = self.get_or_synthesize_prompt(text).await? else {
+        let (audio_res, _) = tokio::join!(
+            self.get_or_synthesize_prompt(text),
+            self.ensure_listening_head_up(true),
+        );
+        let Some(audio) = audio_res? else {
             return Ok(());
         };
         self.microphone.begin_suppress();
@@ -1834,6 +1929,7 @@ impl TicketAssistantPipeline {
                 Ok(rec) => info!("自然口语对话完成: {} ({:?})", rec.message, transcript),
                 Err(e) => debug!("自然口语对话跳过: {e}"),
             }
+            self.ensure_listening_head_up(true).await;
             return;
         }
         if tool == "chat_react" {
@@ -1875,6 +1971,7 @@ impl TicketAssistantPipeline {
                 Ok(rec) => info!("聊天微表情附和完成: {} ({:?})", rec.message, transcript),
                 Err(e) => debug!("聊天微表情附和跳过（静默不播报）: {e}"),
             }
+            self.ensure_listening_head_up(true).await;
             return;
         }
         match self.execute_robot_tool(tool, arguments).await {
@@ -1884,6 +1981,9 @@ impl TicketAssistantPipeline {
                     transcript,
                     &format!("[已执行 {}: {} ({})]", rec.tool, rec.arguments, rec.message),
                 );
+                if !matches!(tool, "head_pose" | "head_expression" | "sit_down") {
+                    self.ensure_listening_head_up(true).await;
+                }
             }
             Err(e) => {
                 warn!("语音触发机器人动作被拦截/失败: {e}");
@@ -2047,6 +2147,7 @@ impl TicketAssistantPipeline {
                     let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
                 }
                 if !has_pending && !self.is_tracking_active() {
+                    self.ensure_listening_head_up(true).await;
                     self.play_cached_wake_ack().await;
                     self.record_turn(&transcript, self.config.robot.wake_ack_text.trim());
                 }

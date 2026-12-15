@@ -168,7 +168,7 @@ curl -X POST "$DUCK/robot/voice-route" \
 `mode` 可选值：
 - `eye`（别名 `eye_track` / `gaze` / `look`）：眼神追踪，原地不动脚，头颈平滑盯住人脸
 - `come`（别名 `come_to_me` / `approach`）：找人并走到面前约 42cm 激光安全距离自动停下打招呼
-- `follow`（别名 `follow_me`）：`NanoDet-Plus-m 320` 人体检测 + 14Hz ToF 融合持续跟走（`<= 42cm` 原地等、`>= 52cm` 续跟，最长 180s）
+- `follow`（别名 `follow_me`）：`NanoDet-Plus-m 320` 人体检测 + 14Hz ToF 融合持续跟走（`<= 60cm` 原地等、`>= 75cm` 续跟，最长 180s）
 
 ```bash
 # 启动持续跟随

@@ -601,12 +601,12 @@ impl AdaptiveEnergyVAD {
         let mut start_prob = self.config.vad_speech_prob_start;
         let mut sustain_prob = self.config.vad_speech_prob_sustain;
         if motion_noise_guard {
-            // While the duck's legs are actively stepping/turning, tighten VAD onset slightly
-            // so rhythmic footstep thuds & servo clacks don't spam empty ASR requests, while
-            // crisp human voice commands ("停下 / 别跟了 / 卸力", prob ~0.85-0.98) still pass immediately.
-            start_prob = (start_prob + 0.22).min(0.76);
-            sustain_prob = (sustain_prob + 0.14).min(0.45);
-            start_thresh = (start_thresh * 2.5).max(0.012);
+            // While the duck's legs are actively stepping/turning, gently tighten VAD onset
+            // so rhythmic footstep thuds don't spam empty ASR requests while normal voice commands
+            // ("停下 / 别跟了 / 卸力") still pass effortlessly.
+            start_prob = (start_prob + 0.12).min(0.65);
+            sustain_prob = (sustain_prob + 0.08).min(0.35);
+            start_thresh = (start_thresh * 2.0).max(0.006);
         }
 
         let mut segment = None;
@@ -642,7 +642,7 @@ impl AdaptiveEnergyVAD {
         } else {
             self.speech_chunks.push(pcm16.to_vec());
             self.speech_frames += 1;
-            if use_silero && win_ran && win_prob >= 0.40 {
+            if use_silero && win_ran && win_prob >= start_prob {
                 self.voiced_windows += 1;
             }
             let is_active = if use_silero {
@@ -670,7 +670,7 @@ impl AdaptiveEnergyVAD {
                 self.reset(use_silero);
 
                 let min_windows = if use_silero {
-                    self.config.vad_min_speech_chunks + usize::from(motion_noise_guard) * 2
+                    self.config.vad_min_speech_chunks + usize::from(motion_noise_guard)
                 } else {
                     0
                 };
@@ -687,7 +687,7 @@ impl AdaptiveEnergyVAD {
                     let peak_dbfs = (20.0 * seg_peak.max(1e-12).log10()).max(-96.0);
                     let duration_s =
                         raw.len() as f64 / (self.sample_rate as f64 * self.channels as f64 * 2.0);
-                    let clean_pcm = normalize_pcm16_for_asr(&raw, 0.80, 10.0);
+                    let clean_pcm = normalize_pcm16_for_asr(&raw, 0.85, 16.0);
                     let wav_bytes = pcm16_to_wav(&clean_pcm, self.sample_rate, self.channels);
                     segment = Some(SpeechSegment {
                         pcm16: raw,
@@ -718,6 +718,7 @@ impl AdaptiveEnergyVAD {
 }
 
 pub type SpeechCallback = Arc<dyn Fn(SpeechSegment) + Send + Sync>;
+pub type SpeechStartCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[async_trait]
 pub trait MicrophoneProvider: Send + Sync {
@@ -727,6 +728,8 @@ pub trait MicrophoneProvider: Send + Sync {
     fn latest_level(&self) -> Option<AudioLevel>;
     fn latest_segment(&self) -> Option<SpeechSegment>;
     fn set_on_speech(&self, cb: SpeechCallback);
+    /// Optional lightweight hook fired when VAD transitions from silence to active speech onset.
+    fn set_on_speech_start(&self, _cb: SpeechStartCallback) {}
     async fn start(&self) -> Result<(), MicrophoneError>;
     async fn stop(&self);
     fn begin_suppress(&self);
@@ -751,6 +754,7 @@ pub struct MicrophoneStream {
     raw_frame_bytes: usize,
     vad_backend_name: Arc<RwLock<String>>,
     on_speech: Arc<RwLock<Option<SpeechCallback>>>,
+    on_speech_start: Arc<RwLock<Option<SpeechStartCallback>>>,
     raw_tx: broadcast::Sender<Vec<u8>>,
     running: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
@@ -791,6 +795,7 @@ impl MicrophoneStream {
             raw_frame_bytes,
             vad_backend_name: Arc::new(RwLock::new(initial_backend)),
             on_speech: Arc::new(RwLock::new(None)),
+            on_speech_start: Arc::new(RwLock::new(None)),
             raw_tx,
             running: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -875,6 +880,12 @@ impl MicrophoneProvider for MicrophoneStream {
         }
     }
 
+    fn set_on_speech_start(&self, cb: SpeechStartCallback) {
+        if let Ok(mut slot) = self.on_speech_start.write() {
+            *slot = Some(cb);
+        }
+    }
+
     async fn start(&self) -> Result<(), MicrophoneError> {
         if self.is_running() {
             return Ok(());
@@ -902,6 +913,7 @@ impl MicrophoneProvider for MicrophoneStream {
         let raw_channels = self.raw_channels;
         let raw_frame_bytes = self.raw_frame_bytes;
         let on_speech = self.on_speech.clone();
+        let on_speech_start = self.on_speech_start.clone();
         let raw_tx = self.raw_tx.clone();
         let running = self.running.clone();
         let stop_flag = self.stop_flag.clone();
@@ -1023,17 +1035,25 @@ impl MicrophoneProvider for MicrophoneStream {
                         // Suppress stationary chassis/servo/fan hum BEFORE Silero VAD & ASR,
                         // freezing noise PSD during TTS playback or active human speech.
                         let allow_noise_update = calibrating
-                            || (!suppressed && !vad.is_speaking() && vad.last_speech_prob() < 0.20);
+                            || (!suppressed && !vad.is_speaking() && vad.last_speech_prob() < 0.12);
                         let denoised = denoiser.process_pcm16(&frame, allow_noise_update);
-                        let clean_frame = boost_pcm16_soft_limit(&denoised, 2.2);
+                        let clean_frame = boost_pcm16_soft_limit(&denoised, 2.5);
                         let _ = raw_tx.send(clean_frame.clone());
 
                         if calibrating {
                             vad.calibrate_noise(&clean_frame);
                         }
                         let motion_active = motion_guard.load(Ordering::Relaxed);
+                        let was_speaking = vad.is_speaking();
                         let (level, maybe_seg) =
                             vad.process_with_guard(&clean_frame, None, suppressed, motion_active);
+                        if !was_speaking
+                            && level.speaking
+                            && config.vad_enabled
+                            && let Some(cb) = on_speech_start.read().ok().and_then(|g| g.clone())
+                        {
+                            cb();
+                        }
                         if let Ok(mut w) = latest_level.write() {
                             *w = Some(level);
                         }

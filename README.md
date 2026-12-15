@@ -35,7 +35,7 @@
 ### 4. 端侧视觉追踪、激光寻人与高帧持续跟随
 - **眼神追踪（`EyeTrack`）**：内嵌轻量 **YuNet ONNX（227KB）** 人脸检测，原地不动脚，4 轴头颈平滑锁定人脸注视，凑近触发激光 ToF 害羞互动。
 - **喊小鸭过来（`ComeToMe`）**：视觉寻人 → 转向对准 → 迈步走近，结合头顶 **VL53L5CX 8×8 激光 ToF（15Hz）** 与视觉人脸高度双保险在安全距离（~42cm）自动停步打招呼。
-- **持续跟随（`FollowMe`）**：内嵌 **RangiLyu NanoDet-Plus-m 320×320** 端侧人体背影/全身检测 + **14Hz ToF 帧间融合闭环**，支持弯道顺滑跟走、`<70ms` 贴脸急刹、近距离自动原地等待（`<= 42cm`）与迈步即刻续跟（`>= 52cm`），并支持随时语音 **0ms「停下 / 别跟了」** 急停。
+- **持续跟随（`FollowMe`）**：内嵌 **RangiLyu NanoDet-Plus-m 320×320** 端侧人体背影/全身检测 + **14Hz ToF 帧间融合闭环**，支持弯道顺滑跟走、`<70ms` 贴脸急刹、近距离自动原地等待（`<= 60cm`）与迈步即刻续跟（`>= 75cm`），并支持随时语音 **0ms「停下 / 别跟了」** 急停。
 
 ### 5. 全身动作联动、自定义编排与多步连招
 - **官方原生动作全接入**：直连 `/run/robotd.sock` 动态读取 **13 项官方表情**、**7 项身体技能**（翻滚、左/右脚踢、滑轮站立、装死、低头捡物、起坐切换）、**4 轴头部姿态**、**身体姿态**与**校准行走/原地转向**。
@@ -299,9 +299,9 @@ ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `audio.vad_backend` | `"auto"` | `"auto"` 优先动态加载板载 `libonnxruntime.so` 运行 Silero VAD，缺失时回退 `"energy"` |
-| `audio.vad_speech_prob_start` | `0.40` | Silero 起录人声概率阈值（行走时自动动态抬高以抑制脚步声） |
-| `audio.vad_silence_ms` | `750` | 说完停顿多少毫秒结束收音（兼顾「小鸭，向右转」自然停顿不断句） |
-| `audio.mic_pga_volume` | `82` | `aic3104` 硬件麦克风增益（0–119，82 约 +41 dB，优化远场收音） |
+| `audio.vad_speech_prob_start` | `0.28` | Silero 起录人声概率阈值（高灵敏远场调优；行走时自动温和抬高以抑制脚步声） |
+| `audio.vad_silence_ms` | `650` | 说完停顿多少毫秒结束收音（兼顾停顿不断句与更快响应） |
+| `audio.mic_pga_volume` | `92` | `aic3104` 硬件麦克风增益（0–119，92 约 +46 dB，兼顾远场高灵敏与低底噪不自激） |
 | `voice_ack_cue_enabled` | `false` | 捕获人声送转写时是否轻响 95ms 提示音（默认关闭，按需开启） |
 | `camera.ae_settle_limit_s` | `2.5` | 相机冷启动曝光稳定等待上限（秒） |
 | `asr.keyword_required` | `true` | 是否启用关键词/意图门控（`false` 时任意人声直接触发拍照） |
@@ -316,8 +316,9 @@ ssh radxa@192.168.0.103 "journalctl -u ticket-assistant -n 50 --no-pager"
 | `robot.context_turns` / `context_ttl_s` | `6` / `90.0` | 多轮对话记忆上限轮数与过期秒数 |
 | `robot.padd_lease_enabled` | `true` | 是否遵守 `/run/padd/ai-input` 与 `/run/padd/ai-mouth` 实体手柄租约（手柄随时抢断） |
 | `robot.speech_mouth_enabled` | `true` | 播报语音时是否按实时音频音量包络驱动鸭嘴同步张合对口型 |
+| `robot.listening_head_up_enabled` | `true` | 听人讲话与开口说话期间是否自动保持抬头仰视姿态（`listening_head_pitch: -1.15`, `listening_neck_pitch: 0.30`） |
 | `robot.allow_voice_enable` | `true` | 是否允许语音明确口令脱离手柄执行两步使能（含同音容错与防误触校验） |
-| `robot.follow_hold_tof_mm` / `follow_resume_tof_mm` | `420.0` / `520.0` | 持续跟随的激光 ToF 原地停步距离与续跟起步距离（毫米） |
+| `robot.follow_hold_tof_mm` / `follow_resume_tof_mm` | `600.0` / `750.0` | 持续跟随的激光 ToF 原地停步距离与续跟起步距离（毫米） |
 | `robot.follow_person_threshold` | `0.35` | `NanoDet-Plus-m 320×320` 人体检测置信度阈值 |
 
 ---

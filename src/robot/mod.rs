@@ -2176,8 +2176,17 @@ impl RobotActionGate {
                         let val = optional_num(args, axis, lo, hi)?;
                         params.insert(axis.to_owned(), json!(val));
                     }
-                    self.send_checked("robot.head", Value::Object(params.clone()))
-                        .await?;
+                    let ticks = if self.config.padd_lease_enabled { 6 } else { 1 };
+                    for idx in 0..ticks {
+                        if let Some(l) = &lease {
+                            l.ensure_current()?;
+                        }
+                        self.send_checked("robot.head", Value::Object(params.clone()))
+                            .await?;
+                        if idx + 1 < ticks {
+                            tokio::time::sleep(Duration::from_millis(70)).await;
+                        }
+                    }
                     Ok(ActionExecutionRecord {
                         tool: "head_pose".into(),
                         arguments: Value::Object(params),
@@ -2631,6 +2640,76 @@ impl RobotActionGate {
             message: "已切断舵机力矩并卸力".into(),
             audible: false,
         })
+    }
+
+    /// Gently tilt the duck's head upward into an attentive listening/speaking posture so it looks
+    /// up at people instead of staring downward at neutral (`+0.40 rad` physical). Streams `robot.head`
+    /// over ~490ms while holding `PaddInputLease` so `robotd`'s low-pass filtered head controller
+    /// reaches target and persists cleanly after lease release. Silently no-ops when disabled,
+    /// not motion-ready, or if another body action currently holds `action_lock`.
+    pub async fn apply_listening_head_pose(&self) -> bool {
+        self.apply_listening_head_pose_with_roll(0.0).await
+    }
+
+    /// Same as [`Self::apply_listening_head_pose`], with an optional subtle `head_roll` tilt
+    /// (e.g. curious/playful expression while keeping the head lifted up during spoken replies).
+    pub async fn apply_listening_head_pose_with_roll(&self, roll_rad: f64) -> bool {
+        if !self.config.listening_head_up_enabled {
+            return false;
+        }
+        let Ok(_lock) = self.action_lock.try_lock() else {
+            return false;
+        };
+        let state = self.readiness().await;
+        if !state.connected || !state.motion_ready {
+            return false;
+        }
+        let mut lease = match self.acquire_lease_if_enabled().await {
+            Ok(l) => l,
+            Err(e) => {
+                debug!("跳过听讲抬头姿态（未获取到 padd 租约）: {e}");
+                return false;
+            }
+        };
+        let ranges = self.catalog().head_ranges(self.head_rad());
+        let (neck_lo, neck_hi) = ranges.get("neck_pitch").copied().unwrap_or((-1.0, 1.0));
+        let (head_lo, head_hi) = ranges.get("head_pitch").copied().unwrap_or((-1.57, 1.57));
+        let (roll_lo, roll_hi) = ranges.get("head_roll").copied().unwrap_or((-0.43, 0.43));
+        let neck_pitch = self.config.listening_neck_pitch.clamp(neck_lo, neck_hi);
+        let head_pitch = self.config.listening_head_pitch.clamp(head_lo, head_hi);
+        let head_roll = roll_rad.clamp(roll_lo, roll_hi);
+        let payload = json!({
+            "neck_pitch": neck_pitch,
+            "head_pitch": head_pitch,
+            "head_yaw": 0.0,
+            "head_roll": head_roll,
+        });
+        let ticks = if self.config.padd_lease_enabled { 7 } else { 1 };
+        let mut ok = true;
+        for idx in 0..ticks {
+            if let Some(l) = &lease
+                && l.ensure_current().is_err()
+            {
+                ok = false;
+                break;
+            }
+            if self.send_checked("robot.head", payload.clone()).await.is_err() {
+                ok = false;
+                break;
+            }
+            if idx + 1 < ticks {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+            }
+        }
+        if let Some(l) = lease.as_mut() {
+            l.release().await;
+        }
+        if ok {
+            debug!(
+                "已切至听讲/说话抬头姿态 (neck_pitch={neck_pitch:.2}, head_pitch={head_pitch:.2}, head_roll={head_roll:.2})"
+            );
+        }
+        ok
     }
 
     /// Spawn a lightweight background lip-sync driver aligned with actual PCM16 audio playback.

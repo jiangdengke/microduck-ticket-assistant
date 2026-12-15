@@ -150,7 +150,7 @@ impl Default for AudioConfig {
             mic_sample_rate: 16000,
             mic_channels: 1,
             mic_capture_channel: "right".into(),
-            mic_pga_volume: 82,
+            mic_pga_volume: 92,
             mic_enable_hpf: true,
             mic_frame_ms: 20,
             speaker_sample_rate: 24000,
@@ -158,19 +158,19 @@ impl Default for AudioConfig {
             vad_enabled: true,
             vad_backend: "auto".into(),
             vad_model_path: String::new(),
-            vad_speech_prob_start: 0.40,
-            vad_speech_prob_sustain: 0.22,
+            vad_speech_prob_start: 0.28,
+            vad_speech_prob_sustain: 0.15,
             vad_min_speech_chunks: 2,
-            vad_min_rms: 0.003,
-            vad_noise_multiplier: 1.65,
-            vad_sustain_ratio: 0.72,
+            vad_min_rms: 0.0015,
+            vad_noise_multiplier: 1.45,
+            vad_sustain_ratio: 0.68,
             vad_start_frames: 2,
-            vad_silence_ms: 750,
-            vad_min_speech_ms: 220,
+            vad_silence_ms: 650,
+            vad_min_speech_ms: 180,
             vad_max_speech_ms: 6000,
-            vad_preroll_ms: 500,
+            vad_preroll_ms: 650,
             mic_warmup_s: 0.8,
-            post_speak_cooldown_s: 0.7,
+            post_speak_cooldown_s: 0.35,
         }
     }
 }
@@ -358,6 +358,9 @@ pub struct RobotConfig {
     pub padd_lease_enabled: bool,
     pub speech_mouth_enabled: bool,
     pub speech_mouth_scale: f64,
+    pub listening_head_up_enabled: bool,
+    pub listening_head_pitch: f64,
+    pub listening_neck_pitch: f64,
     pub mute_expressions: bool,
     pub speak_on_denied: bool,
     pub allow_voice_enable: bool,
@@ -404,6 +407,9 @@ impl Default for RobotConfig {
             padd_lease_enabled: true,
             speech_mouth_enabled: true,
             speech_mouth_scale: 1.0,
+            listening_head_up_enabled: true,
+            listening_head_pitch: -1.15,
+            listening_neck_pitch: 0.30,
             mute_expressions: false,
             speak_on_denied: true,
             allow_voice_enable: true,
@@ -435,8 +441,8 @@ impl Default for RobotConfig {
             come_slow_tof_mm: 650.0,
             come_stop_face_h: 0.38,
             follow_me_max_s: 180.0,
-            follow_hold_tof_mm: 420.0,
-            follow_resume_tof_mm: 520.0,
+            follow_hold_tof_mm: 600.0,
+            follow_resume_tof_mm: 750.0,
             follow_person_threshold: 0.35,
         }
     }
@@ -669,6 +675,14 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
         env.bool("ROBOT_SPEECH_MOUTH_ENABLED", cfg.robot.speech_mouth_enabled);
     cfg.robot.speech_mouth_scale =
         env.f64("ROBOT_SPEECH_MOUTH_SCALE", cfg.robot.speech_mouth_scale);
+    cfg.robot.listening_head_up_enabled = env.bool(
+        "ROBOT_LISTENING_HEAD_UP_ENABLED",
+        cfg.robot.listening_head_up_enabled,
+    );
+    cfg.robot.listening_head_pitch =
+        env.f64("ROBOT_LISTENING_HEAD_PITCH", cfg.robot.listening_head_pitch);
+    cfg.robot.listening_neck_pitch =
+        env.f64("ROBOT_LISTENING_NECK_PITCH", cfg.robot.listening_neck_pitch);
     cfg.robot.mute_expressions = env.bool("ROBOT_MUTE_EXPRESSIONS", cfg.robot.mute_expressions);
     cfg.robot.speak_on_denied = env.bool("ROBOT_SPEAK_ON_DENIED", cfg.robot.speak_on_denied);
     cfg.robot.allow_voice_enable =
@@ -790,7 +804,7 @@ mod tests {
         let empty_env = tmp.path().join(".env");
         let cfg = load_config(Some(&path), Some(&empty_env)).unwrap();
         assert_eq!(cfg.audio.mic_capture_channel, "right");
-        assert_eq!(cfg.audio.mic_pga_volume, 82);
+        assert_eq!(cfg.audio.mic_pga_volume, 92);
         assert_eq!(cfg.lounge.current_lounge, "V17");
         assert_eq!(cfg.server.port, 8095);
         assert_eq!(cfg.agent.vl_model, "qwen3-vl-plus");

@@ -128,8 +128,8 @@ impl SpectralDenoiser {
             calibrated_hops: 0,
             quiet_streak_hops: 0,
             warmup_target_hops: 40, // ~320ms of real non-silent calibration hops
-            g_min: 0.07,            // -23 dB stationary suppression floor
-            over_sub: 2.0,
+            g_min: 0.08,            // -22 dB floor: crushes servo hum while faster attack & gentler over_sub keep quiet speech intact
+            over_sub: 1.65,
         }
     }
 
@@ -192,9 +192,9 @@ impl SpectralDenoiser {
             self.quiet_streak_hops = 0;
         }
         let fast_warmup = self.calibrated_hops < self.warmup_target_hops;
-        // If VAD confirms >= 30 consecutive non-speech hops (~240ms), allow upward adaptation
-        // even if noise jumped (e.g. servos just enabled or fan sped up).
-        let sustained_idle = self.quiet_streak_hops >= 30;
+        // Require >= 50 consecutive quiet non-speech hops (~400ms) before adapting upward so
+        // brief speech bursts aren't absorbed while stationary servo hum still converges cleanly.
+        let sustained_idle = self.quiet_streak_hops >= 50;
 
         for k in 0..NUM_BINS {
             let p = spectrum[k].norm_sq();
@@ -207,9 +207,9 @@ impl SpectralDenoiser {
                     let beta = if p < self.noise_psd[k] {
                         0.12
                     } else if sustained_idle {
-                        0.08
-                    } else if p < self.noise_psd[k] * 2.0 {
-                        0.035
+                        0.06
+                    } else if p < self.noise_psd[k] * 1.8 {
+                        0.03
                     } else {
                         0.002
                     };
@@ -220,8 +220,8 @@ impl SpectralDenoiser {
             }
 
             let gamma = (p / self.noise_psd[k].max(1e-10)).min(1000.0);
-            let xi = 0.92 * (self.prev_gain[k] * self.prev_gain[k] * self.prev_gamma[k])
-                + 0.08 * (gamma - 1.0).max(0.0);
+            let xi = 0.86 * (self.prev_gain[k] * self.prev_gain[k] * self.prev_gamma[k])
+                + 0.14 * (gamma - 1.0).max(0.0);
             // Suppress DC bin (k == 0) completely; smooth Ephraim-Malah Wiener gain elsewhere.
             let g = if k == 0 {
                 0.0

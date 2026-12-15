@@ -1585,24 +1585,41 @@ async fn test_reply_and_react_wake_ack_meta_filter_and_multi_turn_history() {
     assert_eq!(router.seen_history_lens.lock().unwrap().len(), 0);
     assert_eq!(spk.played.lock().unwrap().len(), 0);
 
-    // 3) Pure wake word "小鸭" -> plays cached "在呢！" at 0ms AND opens 25s conversation window
+    // 3) Pure wake word "小鸭" -> plays cached "在呢！" at 0ms, lifts head up attentively, AND opens 25s conversation window
     pipeline.handle_voice_segment(seg.clone()).await;
     assert_eq!(router.seen_history_lens.lock().unwrap().len(), 0);
     assert_eq!(spk.played.lock().unwrap().len(), 1);
     assert_eq!(pipeline.robot_status().await["chat_window_active"], true);
+    assert!(
+        rpc.calls.lock().unwrap().iter().any(|(m, p)| {
+            m == "robot.head"
+                && p["head_pitch"].as_f64().unwrap_or(0.0) <= -1.0
+                && p["neck_pitch"].as_f64().unwrap_or(0.0) >= 0.20
+        }),
+        "listening/wake must tilt duck head upward to face the speaker"
+    );
 
     // 4) Natural chat inside 25s window WITHOUT repeating "小鸭" -> calls router with 1 history turn,
-    //    speaks reply_and_react AND executes silent micro-expression!
+    //    speaks reply_and_react while KEEPING head lifted UP (with curious roll tilt) instead of
+    //    letting built-in emotion_silent_* pull the head back down!
     pipeline.handle_voice_segment(seg.clone()).await;
     assert_eq!(*router.seen_history_lens.lock().unwrap(), vec![1]);
     assert_eq!(spk.played.lock().unwrap().len(), 2);
     assert!(
-        rpc.calls
+        rpc.calls.lock().unwrap().iter().any(|(m, p)| {
+            m == "robot.head"
+                && p["head_pitch"].as_f64().unwrap_or(0.0) <= -1.0
+                && p["head_roll"].as_f64().unwrap_or(0.0).abs() >= 0.15
+        }),
+        "reply_and_react must keep head lifted up with expressive roll tilt while speaking"
+    );
+    assert!(
+        !rpc.calls
             .lock()
             .unwrap()
             .iter()
             .any(|(m, p)| m == "robot.do" && p["skill"] == "emotion_silent_curious"),
-        "reply_and_react must pair spoken TTS with silent micro-expression"
+        "when listening_head_up_enabled is true, speaking must not invoke emotion_silent_* that pulls head down"
     );
 
     // 5) Next chat turn inside 25s window receives 2 turns of multi-turn context!
