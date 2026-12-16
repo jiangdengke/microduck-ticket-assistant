@@ -57,6 +57,11 @@ impl JsonHttpPoster for ReqwestJsonPoster {
             .timeout(timeout)
             .json(payload);
         for (k, v) in headers {
+            // `.json(payload)` already sets `Content-Type: application/json`; avoid duplicate
+            // Content-Type headers that trigger HTTP 415 on strict APIs (e.g. DeepSeek official).
+            if k.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
             req = req.header(k.as_str(), v.as_str());
         }
         let resp = req.send().await.map_err(|e| {

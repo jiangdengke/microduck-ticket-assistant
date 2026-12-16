@@ -47,6 +47,9 @@ impl SsePoster for ReqwestSsePoster {
     ) -> Result<String, ASRError> {
         let mut req = self.client.post(url).timeout(timeout).json(payload);
         for (k, v) in headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
             req = req.header(k.as_str(), v.as_str());
         }
         let resp = req
