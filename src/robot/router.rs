@@ -12,7 +12,7 @@ use tracing::{debug, info};
 use crate::agent::aliyun::JsonHttpPoster;
 use crate::config::RobotConfig;
 
-use super::RobotCatalog;
+use super::{RobotCatalog, RobotMode};
 
 #[derive(Debug, Error)]
 pub enum RouterError {
@@ -71,6 +71,19 @@ pub trait ActionRouter: Send + Sync {
         _allow_chat: bool,
     ) -> Result<RouteDecision, RouterError> {
         self.route_with_history(transcript, catalog, head_rad, history)
+            .await
+    }
+
+    async fn route_with_mode(
+        &self,
+        transcript: &str,
+        catalog: &RobotCatalog,
+        head_rad: f64,
+        history: &[ConversationTurn],
+        allow_chat: bool,
+        _mode: RobotMode,
+    ) -> Result<RouteDecision, RouterError> {
+        self.route_with_context(transcript, catalog, head_rad, history, allow_chat)
             .await
     }
 }
@@ -210,6 +223,26 @@ impl ActionRouter for BailianActionRouter {
         history: &[ConversationTurn],
         allow_chat: bool,
     ) -> Result<RouteDecision, RouterError> {
+        self.route_with_mode(
+            transcript,
+            catalog,
+            head_rad,
+            history,
+            allow_chat,
+            RobotMode::Leisure,
+        )
+        .await
+    }
+
+    async fn route_with_mode(
+        &self,
+        transcript: &str,
+        catalog: &RobotCatalog,
+        head_rad: f64,
+        history: &[ConversationTurn],
+        allow_chat: bool,
+        mode: RobotMode,
+    ) -> Result<RouteDecision, RouterError> {
         let cleaned = transcript.trim();
         if cleaned.is_empty() {
             return Ok(RouteDecision::StaySilent { latency_ms: 0 });
@@ -222,19 +255,33 @@ impl ActionRouter for BailianActionRouter {
 
         let allow_react = allow_chat && self.config.chat_react_enabled;
         let allow_reply = allow_chat && self.config.chat_reply_enabled;
-        let tools = catalog.to_openai_tools(
+        let tools = catalog.to_openai_tools_for_mode(
             head_rad,
             true,
             self.config.allow_voice_enable,
             allow_react,
             allow_reply,
+            mode,
         );
+        let mode_prompt_addon = match mode {
+            RobotMode::Work => concat!(
+                "\n【当前运行模式：工作模式（work）】\n",
+                "桌面安全保护已开启：当前工具列表仅包含抬头/低头/转头/歪头、官方表情、张嘴、原地眼神追踪、语音对话、查机票、使能/卸力与模式切换；已隐藏行走、转向、跟随、过来找我、坐下/站起、翻滚/踢腿与全身编排动作。\n",
+                "- 仅当用户明确说切换/进入/开启休闲模式（或娱乐/玩耍/自由模式）时，调用 set_robot_mode(mode=\"leisure\")；说切回工作模式时调用 set_robot_mode(mode=\"work\")。\n",
+                "- 若用户只是要求往前走、转向、跟着我、过来、坐下、翻滚、跳舞等休闲模式动作，但没有要求切换模式：严禁擅自调用 set_robot_mode 解锁，请直接调用 reply_and_react 礼貌提醒（例如：“我现在是工作模式不能乱走动，说切换休闲模式就可以啦。”）。"
+            ),
+            RobotMode::Leisure => concat!(
+                "\n【当前运行模式：休闲模式（leisure）】\n",
+                "走动、转向、跟随、过来找我、坐下/站起、翻滚/踢腿与自定义编排动作已全部解锁；若用户明确说切回工作模式/桌面模式/办公模式，请调用 set_robot_mode(mode=\"work\")。"
+            ),
+        };
+        let system_prompt = format!("{ROUTER_SYSTEM_PROMPT}{mode_prompt_addon}");
         let is_dashscope = self
             .config
             .router_endpoint
             .contains("dashscope.aliyuncs.com");
         let mut messages = Vec::with_capacity(2 + history.len() * 2);
-        messages.push(json!({ "role": "system", "content": ROUTER_SYSTEM_PROMPT }));
+        messages.push(json!({ "role": "system", "content": system_prompt }));
         for turn in history {
             messages.push(json!({ "role": "user", "content": turn.user }));
             messages.push(json!({ "role": "assistant", "content": turn.assistant }));
@@ -494,5 +541,55 @@ mod tests {
             }
             other => panic!("expected run_sequence, got {other:?}"),
         }
+
+        // Work Mode route omits walking/body skills and injects Work Mode prompt rules
+        let work_poster = Arc::new(FakeRouterPoster {
+            response: json!({
+                "choices": [{
+                    "message": {
+                        "tool_calls": [{
+                            "type": "function",
+                            "function": {
+                                "name": "reply_and_react",
+                                "arguments": "{\"speech\": \"我现在是工作模式不能乱走动，说切换休闲模式就可以啦。\", \"emotion\": \"curious\"}"
+                            }
+                        }]
+                    }
+                }]
+            }),
+            captured: Mutex::new(None),
+        });
+        let work_router = BailianActionRouter::with_poster(
+            RobotConfig::default(),
+            "sk-test".into(),
+            String::new(),
+            work_poster.clone(),
+        );
+        let work_dec = work_router
+            .route_with_mode("帮我往前面溜达几步", &cat, 2.5, &[], true, RobotMode::Work)
+            .await
+            .unwrap();
+        match work_dec {
+            RouteDecision::RobotAction { tool, .. } => assert_eq!(tool, "reply_and_react"),
+            other => panic!("expected reply_and_react, got {other:?}"),
+        }
+        let sent_work = work_poster.captured.lock().unwrap().clone().unwrap();
+        let sent_names: Vec<&str> = sent_work["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(!sent_names.contains(&"walk_short"));
+        assert!(!sent_names.contains(&"perform_skill"));
+        assert!(!sent_names.contains(&"follow_me"));
+        assert!(sent_names.contains(&"set_robot_mode"));
+        assert!(sent_names.contains(&"express_emotion"));
+        assert!(
+            sent_work["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("当前运行模式：工作模式")
+        );
     }
 }

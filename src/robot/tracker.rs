@@ -219,6 +219,7 @@ impl VisualTracker {
         mode: TrackMode,
         on_complete: Option<OnTrackComplete>,
     ) -> Result<TrackerStatus, RobotError> {
+        self.gate.check_track_mode_allowed(mode)?;
         self.stop("切换到新追踪模式").await;
 
         // Pre-flight readiness check before spawning so callers get immediate denial feedback!
@@ -1368,6 +1369,7 @@ mod tests {
         });
         let gate = Arc::new(RobotActionGate::with_rpc(
             RobotConfig {
+                default_mode: "leisure".into(),
                 padd_lease_enabled: false,
                 come_to_me_max_s: 5.0,
                 come_stop_tof_mm: 420.0,
@@ -1474,6 +1476,7 @@ mod tests {
         });
         let gate = Arc::new(RobotActionGate::with_rpc(
             RobotConfig {
+                default_mode: "leisure".into(),
                 padd_lease_enabled: false,
                 follow_me_max_s: 15.0,
                 follow_hold_tof_mm: 1000.0,
@@ -1542,5 +1545,51 @@ mod tests {
         let last_move = calls.iter().rev().find(|(m, _)| m == "robot.move").unwrap();
         assert_eq!(last_move.1["vx"], 0.0);
         assert_eq!(last_move.1["vyaw"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_work_mode_blocks_moving_trackers_without_stopping_eye_track() {
+        let rpc = Arc::new(MockRpc {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let gate = Arc::new(RobotActionGate::with_rpc(
+            RobotConfig {
+                default_mode: "work".into(),
+                padd_lease_enabled: false,
+                ..Default::default()
+            },
+            rpc.clone(),
+        ));
+        let tof = Arc::new(MockTof {
+            dist_mm: StdMutex::new(900),
+        });
+        let tof_for_det = Arc::clone(&tof);
+        let tracker = VisualTracker::with_detector_factories(
+            gate,
+            Arc::new(MockCamera),
+            tof,
+            Arc::new(move |_| {
+                Ok(Box::new(ScriptedFaceDetector {
+                    step: 0,
+                    tof: Arc::clone(&tof_for_det),
+                }))
+            }),
+            Arc::new(|_| Err("person detector should never load in work mode".into())),
+        );
+
+        // EyeTrack is allowed in Work Mode
+        tracker.start(TrackMode::EyeTrack, None).await.unwrap();
+        assert!(tracker.is_active());
+
+        // FollowMe and ComeToMe must be denied cleanly WITHOUT stopping active EyeTrack!
+        let err_follow = tracker.start(TrackMode::FollowMe, None).await.unwrap_err();
+        assert!(err_follow.to_string().contains("当前处于工作模式"));
+        assert!(tracker.is_active(), "rejected FollowMe must not interrupt active EyeTrack");
+
+        let err_come = tracker.start(TrackMode::ComeToMe, None).await.unwrap_err();
+        assert!(err_come.to_string().contains("当前处于工作模式"));
+        assert!(tracker.is_active(), "rejected ComeToMe must not interrupt active EyeTrack");
+
+        tracker.stop("测试结束").await;
     }
 }

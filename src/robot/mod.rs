@@ -81,6 +81,97 @@ const ALLOWED_SEQUENCE_TOOLS: &[&str] = &[
     "wait",
 ];
 
+const WORK_ALLOWED_SEQUENCE_TOOLS: &[&str] = &[
+    "express_emotion",
+    "stop_moving",
+    "head_pose",
+    "head_expression",
+    "mouth_pose",
+    "wait",
+];
+
+pub const WORK_MODE_ALLOWED_TOOLS: &[&str] = &[
+    "scan_ticket",
+    "reply_and_react",
+    "express_emotion",
+    "chat_react",
+    "head_pose",
+    "head_expression",
+    "mouth_pose",
+    "start_eye_tracking",
+    "stop_tracking",
+    "stop_moving",
+    "wait",
+    "stay_silent",
+    "enable_robot",
+    "relax_robot",
+    "set_robot_mode",
+];
+
+pub const WORK_MODE_BLOCKED_TOOLS: &[&str] = &[
+    "walk_short",
+    "follow_me",
+    "come_to_me",
+    "perform_skill",
+    "sit_down",
+    "stand_up",
+    "body_pose",
+    "perform_custom_action",
+];
+
+/// High-level operating mode governing the desk-safe motion boundary:
+/// - `Work`: strictly neck-and-above motions + speech/ticket-scan/eye-tracking/power (feet planted).
+/// - `Leisure`: full-body skills, walking, turning, following, sit/stand, and custom choreographies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RobotMode {
+    #[default]
+    Work,
+    Leisure,
+}
+
+impl RobotMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Work => "work",
+            Self::Leisure => "leisure",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Work => "工作模式",
+            Self::Leisure => "休闲模式",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "work" | "desk" | "office" | "工作" | "工作模式" | "桌面" | "桌面模式" | "办公"
+            | "办公模式" => Some(Self::Work),
+            "leisure" | "play" | "fun" | "free" | "active" | "休闲" | "休闲模式" | "娱乐"
+            | "娱乐模式" | "玩耍" | "玩耍模式" | "自由" | "自由模式" => Some(Self::Leisure),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `tool` is permitted in this operating mode.
+    /// Note: `run_sequence` is checked step-by-step via [`Self::is_tool_allowed`] on every step.
+    pub fn is_tool_allowed(self, tool: &str) -> bool {
+        match self {
+            Self::Leisure => true,
+            Self::Work => WORK_MODE_ALLOWED_TOOLS.contains(&tool),
+        }
+    }
+
+    pub fn is_track_mode_allowed(self, track_mode: TrackMode) -> bool {
+        match self {
+            Self::Leisure => true,
+            Self::Work => matches!(track_mode, TrackMode::EyeTrack),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum RobotError {
     #[error("{0}")]
@@ -765,7 +856,7 @@ impl RobotCatalog {
         self.skills.is_empty() && self.expressions.is_empty()
     }
 
-    /// Generate OpenAI-compatible Function Calling tool definitions matching Microduck Console V315.
+    /// Generate OpenAI-compatible Function Calling tool definitions (full Leisure catalog).
     pub fn to_openai_tools(
         &self,
         head_rad: f64,
@@ -774,6 +865,29 @@ impl RobotCatalog {
         chat_react_enabled: bool,
         chat_reply_enabled: bool,
     ) -> Vec<Value> {
+        self.to_openai_tools_for_mode(
+            head_rad,
+            include_ticket_scan,
+            allow_voice_enable,
+            chat_react_enabled,
+            chat_reply_enabled,
+            RobotMode::Leisure,
+        )
+    }
+
+    /// Generate mode-aware OpenAI-compatible Function Calling tool definitions.
+    /// In [`RobotMode::Work`], lower-body / full-body motion tools are omitted completely so
+    /// the LLM stays within the desk-safe neck-and-above boundary while still exposing `set_robot_mode`.
+    pub fn to_openai_tools_for_mode(
+        &self,
+        head_rad: f64,
+        include_ticket_scan: bool,
+        allow_voice_enable: bool,
+        chat_react_enabled: bool,
+        chat_reply_enabled: bool,
+        robot_mode: RobotMode,
+    ) -> Vec<Value> {
+        let is_leisure = robot_mode == RobotMode::Leisure;
         let mut tools = Vec::new();
         let make_tool = |name: &str, desc: &str, properties: Value, required: Vec<&str>| {
             json!({
@@ -800,7 +914,7 @@ impl RobotCatalog {
             ));
         }
 
-        if !self.skills.is_empty() {
+        if is_leisure && !self.skills.is_empty() {
             let names: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
             let labels = names
                 .iter()
@@ -832,26 +946,28 @@ impl RobotCatalog {
             ));
         }
 
-        let custom_names: Vec<&str> = CUSTOM_ACTIONS.iter().map(|c| c.name).collect();
-        let custom_desc = CUSTOM_ACTIONS
-            .iter()
-            .map(|c| format!("{}={}（{}）", c.name, c.label, c.meaning))
-            .collect::<Vec<_>>()
-            .join("；");
-        tools.push(make_tool(
-            "perform_custom_action",
-            &format!(
-                "执行基于连续头部/身体/嘴巴轴平滑编排的自定义特色动作。可选值：{custom_desc}"
-            ),
-            json!({
-                "action": {
-                    "type": "string",
-                    "enum": custom_names,
-                    "description": "自定义动作标识"
-                }
-            }),
-            vec!["action"],
-        ));
+        if is_leisure {
+            let custom_names: Vec<&str> = CUSTOM_ACTIONS.iter().map(|c| c.name).collect();
+            let custom_desc = CUSTOM_ACTIONS
+                .iter()
+                .map(|c| format!("{}={}（{}）", c.name, c.label, c.meaning))
+                .collect::<Vec<_>>()
+                .join("；");
+            tools.push(make_tool(
+                "perform_custom_action",
+                &format!(
+                    "执行基于连续头部/身体/嘴巴轴平滑编排的自定义特色动作。可选值：{custom_desc}"
+                ),
+                json!({
+                    "action": {
+                        "type": "string",
+                        "enum": custom_names,
+                        "description": "自定义动作标识"
+                    }
+                }),
+                vec!["action"],
+            ));
+        }
 
         if !self.expressions.is_empty() {
             let names: Vec<&str> = self.expressions.iter().map(|e| e.name.as_str()).collect();
@@ -859,7 +975,7 @@ impl RobotCatalog {
                 .expressions
                 .iter()
                 .map(|e| {
-                    if e.name == "mock" {
+                    if e.name == "mock" && is_leisure {
                         format!(
                             "{}={}（{}；注意：若用户要求嘲讽/挑衅/你过来啊，请改用 perform_custom_action 的 taunt_come_here）",
                             e.name, e.label, e.meaning
@@ -886,7 +1002,7 @@ impl RobotCatalog {
             ));
         }
 
-        if self.skills.iter().any(|s| s.name == "sit_toggle") {
+        if is_leisure && self.skills.iter().any(|s| s.name == "sit_toggle") {
             tools.push(make_tool(
                 "sit_down",
                 "让小鸭坐下（当用户说坐下、蹲下时调用）。",
@@ -901,17 +1017,19 @@ impl RobotCatalog {
             ));
         }
 
-        tools.push(make_tool(
-            "walk_short",
-            "使用现有 Walk 模型短距离行走、后退、侧移或原地转向，最多 5.5 秒，结束后自动停步。实机最大转向角速度约 1.0 rad/s：原地右转 90° 请给 vx=0, vy=0, vyaw=-1.0, seconds=2.3；原地左转 90° 给 vx=0, vy=0, vyaw=1.0, seconds=2.3；向后转 180° 给 vyaw=1.0, seconds=4.2；往前走两步给 vx=0.22, vy=0, vyaw=0, seconds=1.8；后退给 vx=-0.18, seconds=1.6。",
-            json!({
-                "vx": {"type": "number", "minimum": -0.3, "maximum": 0.3, "description": "前后速度 m/s，正向前负向后"},
-                "vy": {"type": "number", "minimum": -0.2, "maximum": 0.2, "description": "左右侧移速度 m/s，正向左负向右"},
-                "vyaw": {"type": "number", "minimum": -1.5, "maximum": 1.5, "description": "转向角速度 rad/s，正左转负右转（实机常用 ±1.0）"},
-                "seconds": {"type": "number", "minimum": 0.1, "maximum": 5.5, "description": "持续秒数（原地转 90° 建议 2.3s，向后转 180° 建议 4.2s）"}
-            }),
-            vec!["vx", "vy", "vyaw", "seconds"],
-        ));
+        if is_leisure {
+            tools.push(make_tool(
+                "walk_short",
+                "使用现有 Walk 模型短距离行走、后退、侧移或原地转向，最多 5.5 秒，结束后自动停步。实机最大转向角速度约 1.0 rad/s：原地右转 90° 请给 vx=0, vy=0, vyaw=-1.0, seconds=2.3；原地左转 90° 给 vx=0, vy=0, vyaw=1.0, seconds=2.3；向后转 180° 给 vyaw=1.0, seconds=4.2；往前走两步给 vx=0.22, vy=0, vyaw=0, seconds=1.8；后退给 vx=-0.18, seconds=1.6。",
+                json!({
+                    "vx": {"type": "number", "minimum": -0.3, "maximum": 0.3, "description": "前后速度 m/s，正向前负向后"},
+                    "vy": {"type": "number", "minimum": -0.2, "maximum": 0.2, "description": "左右侧移速度 m/s，正向左负向右"},
+                    "vyaw": {"type": "number", "minimum": -1.5, "maximum": 1.5, "description": "转向角速度 rad/s，正左转负右转（实机常用 ±1.0）"},
+                    "seconds": {"type": "number", "minimum": 0.1, "maximum": 5.5, "description": "持续秒数（原地转 90° 建议 2.3s，向后转 180° 建议 4.2s）"}
+                }),
+                vec!["vx", "vy", "vyaw", "seconds"],
+            ));
+        }
 
         tools.push(make_tool(
             "stop_moving",
@@ -920,17 +1038,19 @@ impl RobotCatalog {
             vec![],
         ));
 
-        tools.push(make_tool(
-            "body_pose",
-            "短暂调整身体高度、俯仰或侧倾，自动复位。",
-            json!({
-                "z": {"type": "number", "minimum": -0.025, "maximum": 0.01, "description": "身体升降米"},
-                "pitch": {"type": "number", "minimum": -0.25, "maximum": 0.25, "description": "身体俯仰 rad"},
-                "roll": {"type": "number", "minimum": -0.25, "maximum": 0.25, "description": "身体侧倾 rad"},
-                "seconds": {"type": "number", "minimum": 0.1, "maximum": 1.5, "description": "持续秒数"}
-            }),
-            vec!["z", "pitch", "roll", "seconds"],
-        ));
+        if is_leisure {
+            tools.push(make_tool(
+                "body_pose",
+                "短暂调整身体高度、俯仰或侧倾，自动复位。",
+                json!({
+                    "z": {"type": "number", "minimum": -0.025, "maximum": 0.01, "description": "身体升降米"},
+                    "pitch": {"type": "number", "minimum": -0.25, "maximum": 0.25, "description": "身体俯仰 rad"},
+                    "roll": {"type": "number", "minimum": -0.25, "maximum": 0.25, "description": "身体侧倾 rad"},
+                    "seconds": {"type": "number", "minimum": 0.1, "maximum": 1.5, "description": "持续秒数"}
+                }),
+                vec!["z", "pitch", "roll", "seconds"],
+            ));
+        }
 
         tools.push(make_tool(
             "mouth_pose",
@@ -988,19 +1108,21 @@ impl RobotCatalog {
             vec![],
         ));
 
-        tools.push(make_tool(
-            "come_to_me",
-            "视觉寻人并走到用户身边（一次性到达即停）：开启摄像头寻找人脸，转向对准后迈步走过去，并由头顶激光 ToF 测距在安全距离（约 42cm）自动停步打招呼。当用户说“小鸭过来”“过来找我”“走到我身边来”“来我这儿”时调用。",
-            json!({}),
-            vec![],
-        ));
+        if is_leisure {
+            tools.push(make_tool(
+                "come_to_me",
+                "视觉寻人并走到用户身边（一次性到达即停）：开启摄像头寻找人脸，转向对准后迈步走过去，并由头顶激光 ToF 测距在安全距离（约 42cm）自动停步打招呼。当用户说“小鸭过来”“过来找我”“走到我身边来”“来我这儿”时调用。",
+                json!({}),
+                vec![],
+            ));
 
-        tools.push(make_tool(
-            "follow_me",
-            "持续跟随模式：结合端侧人体背影检测（YOLOX-Nano）与头顶 8×8 激光 ToF 测距，小鸭保持约 50cm 安全距离持续跟着用户走（用户停步时原地等待不退出，用户转身往前走或拉开距离后立刻自动跟上），直到用户说“停下 / 别跟了”退出。当用户说“跟着我”“跟我走”“跟着我走”“陪我走”“陪我散步”“开启跟随”时调用。",
-            json!({}),
-            vec![],
-        ));
+            tools.push(make_tool(
+                "follow_me",
+                "持续跟随模式：结合端侧人体背影检测（NanoDet-Plus）与头顶 8×8 激光 ToF 测距，小鸭保持约 60cm 安全距离持续跟着用户走（用户停步时原地等待不退出，用户转身往前走或拉开距离后立刻自动跟上），直到用户说“停下 / 别跟了”退出。当用户说“跟着我”“跟我走”“跟着我走”“陪我走”“陪我散步”“开启跟随”时调用。",
+                json!({}),
+                vec![],
+            ));
+        }
 
         tools.push(make_tool(
             "stop_tracking",
@@ -1009,9 +1131,19 @@ impl RobotCatalog {
             vec![],
         ));
 
+        let seq_tools: &[&str] = if is_leisure {
+            ALLOWED_SEQUENCE_TOOLS
+        } else {
+            WORK_ALLOWED_SEQUENCE_TOOLS
+        };
+        let seq_desc = if is_leisure {
+            "按顺序连续执行多个小鸭动作连招（2~8 步），例如“先坐下再翻滚然后再坐下”、“先点头再往前走两步再转一圈”。单步动作直接调用单个工具；只有一句话明确要求连续做多个动作时才调用 run_sequence。从坐姿接翻滚/踢腿/行走时系统会自动先站稳再执行，也可显式加入 wait 停顿。"
+        } else {
+            "按顺序连续执行多个工作模式允许的头部/表情连招（2~8 步），例如“先点头再歪头再大笑”。单步动作直接调用单个工具；严禁编造走动、坐下或全身技能步骤。"
+        };
         tools.push(make_tool(
             "run_sequence",
-            "按顺序连续执行多个小鸭动作连招（2~8 步），例如“先坐下再翻滚然后再坐下”、“先点头再往前走两步再转一圈”。单步动作直接调用单个工具；只有一句话明确要求连续做多个动作时才调用 run_sequence。从坐姿接翻滚/踢腿/行走时系统会自动先站稳再执行，也可显式加入 wait 停顿。",
+            seq_desc,
             json!({
                 "steps": {
                     "type": "array",
@@ -1023,8 +1155,8 @@ impl RobotCatalog {
                         "properties": {
                             "tool": {
                                 "type": "string",
-                                "enum": ALLOWED_SEQUENCE_TOOLS,
-                                "description": "单步动作工具名（不含 enable_robot / relax_robot）"
+                                "enum": seq_tools,
+                                "description": "单步动作工具名（不含 enable_robot / relax_robot / set_robot_mode）"
                             },
                             "arguments": {
                                 "type": "object",
@@ -1037,6 +1169,19 @@ impl RobotCatalog {
                 }
             }),
             vec!["steps"],
+        ));
+
+        tools.push(make_tool(
+            "set_robot_mode",
+            "切换小鸭运行模式：work=工作模式（仅限抬头/表情/张嘴/对话/查机票/眼神追踪，双脚不动防跌落）；leisure=休闲模式（解锁行走、转向、跟随、过来找我、坐下/站起、翻滚/踢腿与跳舞等全身大动作）。仅在用户明确要求切换模式时调用；若工作模式下用户只是想走动而未要求切模式，切勿擅自切到 leisure。",
+            json!({
+                "mode": {
+                    "type": "string",
+                    "enum": ["work", "leisure"],
+                    "description": "目标模式：work（工作模式）或 leisure（休闲模式）"
+                }
+            }),
+            vec!["mode"],
         ));
 
         if allow_voice_enable {
@@ -1147,7 +1292,7 @@ pub struct RobotReadiness {
     pub cpu_temp_c: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionExecutionRecord {
     pub tool: String,
     pub arguments: Value,
@@ -1220,6 +1365,7 @@ pub struct RobotActionGate {
     config: RobotConfig,
     rpc: Arc<dyn RobotRpc>,
     catalog: RwLock<RobotCatalog>,
+    mode: RwLock<RobotMode>,
     action_lock: Mutex<()>,
     sequence_cancel: AtomicBool,
 }
@@ -1231,13 +1377,80 @@ impl RobotActionGate {
     }
 
     pub fn with_rpc(config: RobotConfig, rpc: Arc<dyn RobotRpc>) -> Self {
+        let initial_mode = RobotMode::from_str_loose(&config.default_mode).unwrap_or(RobotMode::Work);
         Self {
             config,
             rpc,
             catalog: RwLock::new(RobotCatalog::default()),
+            mode: RwLock::new(initial_mode),
             action_lock: Mutex::new(()),
             sequence_cancel: AtomicBool::new(false),
         }
+    }
+
+    pub fn mode(&self) -> RobotMode {
+        self.mode.read().map(|m| *m).unwrap_or(RobotMode::Work)
+    }
+
+    /// Switch runtime operating mode (`work` <-> `leisure`), returning the previous mode.
+    pub fn set_mode(&self, next: RobotMode) -> RobotMode {
+        let prev = match self.mode.write() {
+            Ok(mut guard) => {
+                let old = *guard;
+                *guard = next;
+                old
+            }
+            Err(_) => RobotMode::Work,
+        };
+        if prev != next {
+            info!(
+                "小鸭运行模式切换: {} ({}) -> {} ({})",
+                prev.label(),
+                prev.as_str(),
+                next.label(),
+                next.as_str()
+            );
+        }
+        prev
+    }
+
+    /// Enforce Work/Leisure safety boundary on any tool (including every step inside `run_sequence`).
+    pub fn check_tool_allowed(&self, tool: &str, args: &Value) -> Result<(), RobotError> {
+        let mode = self.mode();
+        if mode == RobotMode::Leisure {
+            return Ok(());
+        }
+        if tool == "run_sequence" {
+            let steps = Self::parse_sequence_steps(args)?;
+            for (idx, step) in steps.iter().enumerate() {
+                if !mode.is_tool_allowed(&step.tool) {
+                    return Err(RobotError::Denied(format!(
+                        "当前处于工作模式，动作连招第 {} 步（{}）属于休闲模式动作，仅支持抬头、表情、对话、眼神追踪和查机票；说「切换休闲模式」即可解锁走动和大动作",
+                        idx + 1,
+                        step.tool
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        if !mode.is_tool_allowed(tool) {
+            return Err(RobotError::Denied(format!(
+                "当前处于工作模式，不支持 {tool}；仅支持抬头、表情、对话、眼神追踪和查机票，说「切换休闲模式」即可解锁走动和大动作"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Enforce Work/Leisure safety boundary on visual tracking modes (`ComeToMe` / `FollowMe` require `Leisure`).
+    pub fn check_track_mode_allowed(&self, track_mode: TrackMode) -> Result<(), RobotError> {
+        let mode = self.mode();
+        if !mode.is_track_mode_allowed(track_mode) {
+            return Err(RobotError::Denied(format!(
+                "当前处于工作模式，不支持{}；仅支持原地眼神追踪、抬头、表情、对话和查机票，说「切换休闲模式」就可以跟着你啦",
+                track_mode.label()
+            )));
+        }
+        Ok(())
     }
 
     pub fn cancel_active_sequence(&self) {
@@ -2304,6 +2517,7 @@ impl RobotActionGate {
             let steps = Self::parse_sequence_steps(args)?;
             return self.execute_sequence(&steps, |_| {}).await;
         }
+        self.check_tool_allowed(tool, args)?;
 
         let _lock = self
             .action_lock
@@ -2336,6 +2550,23 @@ impl RobotActionGate {
             return Err(RobotError::Denied(format!(
                 "单次动作连招最多允许 {MAX_SEQUENCE_STEPS} 步"
             )));
+        }
+        let current_mode = self.mode();
+        for (idx, step) in steps.iter().enumerate() {
+            if !ALLOWED_SEQUENCE_TOOLS.contains(&step.tool.as_str()) {
+                return Err(RobotError::Denied(format!(
+                    "连招第 {} 步包含不允许的工具：{}",
+                    idx + 1,
+                    step.tool
+                )));
+            }
+            if !current_mode.is_tool_allowed(&step.tool) {
+                return Err(RobotError::Denied(format!(
+                    "当前处于工作模式，动作连招第 {} 步（{}）属于休闲模式动作，仅支持抬头、表情、对话、眼神追踪和查机票；说「切换休闲模式」即可解锁走动和大动作",
+                    idx + 1,
+                    step.tool
+                )));
+            }
         }
 
         let _lock = self
@@ -2903,6 +3134,50 @@ pub fn match_instant_relax_phrase(transcript: &str) -> bool {
     INSTANT_RELAX.iter().any(|p| cleaned.contains(p))
 }
 
+/// Immediate 0ms detector for explicit voice mode-switching commands (`工作模式` / `休闲模式`).
+/// Rejects questions, negations, and utterances that mention both modes simultaneously so
+/// nuanced sentences fall through to the LLM router safely.
+pub fn match_mode_switch_phrase(transcript: &str) -> Option<RobotMode> {
+    let normalized = normalize_leading_wake_homophone(transcript);
+    let cleaned = strip_voice_punct(&normalized);
+    if cleaned.is_empty() || cleaned.chars().count() > 18 {
+        return None;
+    }
+    const FORBIDDEN: &[&str] = &[
+        "吗", "呢", "什么", "哪", "怎么", "为什么", "能不能", "可以吗", "是不是", "是否",
+        "有没有", "不要", "别", "不切", "不换", "不进", "不开", "区别", "意思",
+    ];
+    if FORBIDDEN.iter().any(|bad| cleaned.contains(bad)) {
+        return None;
+    }
+
+    let exit_leisure = ["退出休闲", "关闭休闲", "结束休闲"]
+        .iter()
+        .any(|kw| cleaned.contains(kw));
+    let exit_work = ["退出工作", "关闭工作", "结束工作"]
+        .iter()
+        .any(|kw| cleaned.contains(kw));
+    if exit_leisure && !exit_work {
+        return Some(RobotMode::Work);
+    }
+    if exit_work && !exit_leisure {
+        return Some(RobotMode::Leisure);
+    }
+
+    let wants_work = ["工作模式", "桌面模式", "办公模式"]
+        .iter()
+        .any(|kw| cleaned.contains(kw));
+    let wants_leisure = ["休闲模式", "娱乐模式", "玩耍模式", "自由模式"]
+        .iter()
+        .any(|kw| cleaned.contains(kw));
+
+    match (wants_work, wants_leisure) {
+        (true, false) => Some(RobotMode::Work),
+        (false, true) => Some(RobotMode::Leisure),
+        _ => None,
+    }
+}
+
 fn strip_voice_punct(s: &str) -> String {
     s.trim()
         .trim_matches(|c: char| {
@@ -3098,7 +3373,8 @@ pub fn has_explicit_robot_command_hint(transcript: &str) -> bool {
         "右脚踢", "踢腿", "踢脚", "鞠躬", "跳舞", "扭屁股", "嘲讽", "挑衅", "你过来啊",
         "抬头", "低头", "转头", "歪头", "点点头", "摇摇头", "张嘴", "张开嘴", "眼神追踪",
         "跟着我", "跟我走", "走过来", "过来找我", "到我身边", "别跟了", "停止跟随", "使能",
-        "卸力", "回home", "回 home", "回零", "归位",
+        "卸力", "回home", "回 home", "回零", "归位", "工作模式", "休闲模式", "桌面模式",
+        "办公模式", "娱乐模式", "玩耍模式", "自由模式",
     ];
     EXPLICIT_HINTS.iter().any(|kw| lower.contains(kw))
 }
@@ -3464,6 +3740,7 @@ mod tests {
     #[tokio::test]
     async fn test_action_gate_executes_emotion_walk_and_clamps_bounds() {
         let cfg = RobotConfig {
+            default_mode: "leisure".into(),
             padd_lease_enabled: false,
             ..Default::default()
         };
@@ -3748,6 +4025,7 @@ mod tests {
         });
         let gate = RobotActionGate::with_rpc(
             RobotConfig {
+                default_mode: "leisure".into(),
                 padd_lease_enabled: false,
                 sequence_step_pause_s: 0.0,
                 sequence_sit_settle_s: 0.05,
@@ -3907,6 +4185,7 @@ mod tests {
         let rpc = Arc::new(FakeRobotRpc::new(true, false));
         let gate = RobotActionGate::with_rpc(
             RobotConfig {
+                default_mode: "leisure".into(),
                 padd_lease_enabled: false,
                 ..Default::default()
             },
@@ -4132,5 +4411,149 @@ mod tests {
         assert!(!has_explicit_robot_command_hint("知道了"));
         assert!(!has_explicit_robot_command_hint("你先去上厕所，等会儿我再给你说。"));
         assert!(!has_explicit_robot_command_hint("南北高架和匝道都堵死了。"));
+    }
+
+    #[tokio::test]
+    async fn test_work_and_leisure_mode_boundaries_and_phrase_matcher() {
+        // 1) Phrase matcher: explicit switches work; questions/negations/ambiguous fall through to LLM
+        assert_eq!(match_mode_switch_phrase("切换工作模式"), Some(RobotMode::Work));
+        assert_eq!(match_mode_switch_phrase("小鸭，进入工作模式！"), Some(RobotMode::Work));
+        assert_eq!(match_mode_switch_phrase("小雅桌面模式"), Some(RobotMode::Work));
+        assert_eq!(match_mode_switch_phrase("退出休闲模式"), Some(RobotMode::Work));
+        assert_eq!(match_mode_switch_phrase("切换休闲模式"), Some(RobotMode::Leisure));
+        assert_eq!(match_mode_switch_phrase("小安，开启休闲模式"), Some(RobotMode::Leisure));
+        assert_eq!(match_mode_switch_phrase("进入娱乐模式吧"), Some(RobotMode::Leisure));
+        assert_eq!(match_mode_switch_phrase("退出工作模式"), Some(RobotMode::Leisure));
+        assert_eq!(match_mode_switch_phrase("现在是什么模式"), None);
+        assert_eq!(match_mode_switch_phrase("工作模式可以走动吗"), None);
+        assert_eq!(match_mode_switch_phrase("不要切换休闲模式"), None);
+        assert_eq!(match_mode_switch_phrase("从工作模式切到休闲模式"), None);
+
+        // 2) Default RobotConfig starts in Work Mode (desk-safe!)
+        let cfg = RobotConfig {
+            padd_lease_enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(cfg.default_mode, "work");
+        let rpc = Arc::new(FakeRobotRpc::new(true, false));
+        let gate = RobotActionGate::with_rpc(cfg, rpc.clone());
+        let cat = gate.refresh_catalog().await.unwrap();
+        assert_eq!(gate.mode(), RobotMode::Work);
+
+        // 3) Tool catalog filtering in Work Mode vs Leisure Mode
+        let work_tools = cat.to_openai_tools_for_mode(2.5, true, true, true, true, RobotMode::Work);
+        let work_names: Vec<&str> = work_tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        for allowed in [
+            "scan_ticket",
+            "express_emotion",
+            "chat_react",
+            "reply_and_react",
+            "head_pose",
+            "head_expression",
+            "mouth_pose",
+            "start_eye_tracking",
+            "stop_tracking",
+            "stop_moving",
+            "run_sequence",
+            "set_robot_mode",
+            "enable_robot",
+            "relax_robot",
+            "stay_silent",
+        ] {
+            assert!(work_names.contains(&allowed), "Work mode missing tool {allowed}");
+        }
+        for blocked in WORK_MODE_BLOCKED_TOOLS {
+            assert!(!work_names.contains(blocked), "Work mode must hide tool {blocked}");
+        }
+        let seq_tool = work_tools
+            .iter()
+            .find(|t| t["function"]["name"] == "run_sequence")
+            .unwrap();
+        let seq_enum: Vec<&str> = seq_tool["function"]["parameters"]["properties"]["steps"]
+            ["items"]["properties"]["tool"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!seq_enum.contains(&"walk_short"));
+        assert!(!seq_enum.contains(&"sit_down"));
+        assert!(seq_enum.contains(&"express_emotion"));
+        assert!(seq_enum.contains(&"head_pose"));
+
+        // 4) ActionGate blocks every Leisure-only tool & mixed sequence in Work Mode without touching robotd!
+        for (tool, args) in [
+            ("walk_short", json!({"vx": 0.2, "vy": 0.0, "vyaw": 0.0, "seconds": 0.5})),
+            ("perform_skill", json!({"skill": "roulade"})),
+            ("sit_down", json!({})),
+            ("stand_up", json!({})),
+            ("body_pose", json!({"z": 0.0, "pitch": 0.1, "roll": 0.0, "seconds": 0.3})),
+            ("perform_custom_action", json!({"action": "dance_wiggle"})),
+            ("perform_custom_action", json!({"action": "bow_welcome"})),
+            (
+                "run_sequence",
+                json!({"steps": [
+                    {"tool": "express_emotion", "arguments": {"emotion": "yes"}},
+                    {"tool": "walk_short", "arguments": {"vx": 0.2, "vy": 0.0, "vyaw": 0.0, "seconds": 0.5}}
+                ]}),
+            ),
+        ] {
+            let err = gate.execute_tool(tool, &args).await.unwrap_err();
+            assert!(
+                err.to_string().contains("当前处于工作模式"),
+                "expected Work mode denial for {tool}, got: {err}"
+            );
+        }
+        assert!(
+            !rpc.calls.lock().unwrap().iter().any(|(m, _)| m == "robot.move"),
+            "Work mode must never issue robot.move"
+        );
+        assert!(gate.check_track_mode_allowed(TrackMode::EyeTrack).is_ok());
+        assert!(gate.check_track_mode_allowed(TrackMode::ComeToMe).is_err());
+        assert!(gate.check_track_mode_allowed(TrackMode::FollowMe).is_err());
+
+        // 5) Neck-and-above tools & pure-head sequences succeed in Work Mode
+        assert!(
+            gate.execute_tool("express_emotion", &json!({"emotion": "yes"}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            gate.execute_tool("head_pose", &json!({"head_pitch": -0.5}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            gate.execute_tool("mouth_pose", &json!({"open": 0.6}))
+                .await
+                .is_ok()
+        );
+        assert!(
+            gate.execute_tool(
+                "run_sequence",
+                &json!({"steps": [
+                    {"tool": "express_emotion", "arguments": {"emotion": "yes"}},
+                    {"tool": "wait", "arguments": {"seconds": 0.1}}
+                ]})
+            )
+            .await
+            .is_ok()
+        );
+
+        // 6) Switching to Leisure unlocks walking immediately!
+        assert_eq!(gate.set_mode(RobotMode::Leisure), RobotMode::Work);
+        assert_eq!(gate.mode(), RobotMode::Leisure);
+        assert!(gate.check_track_mode_allowed(TrackMode::FollowMe).is_ok());
+        assert!(
+            gate.execute_tool(
+                "walk_short",
+                &json!({"vx": 0.15, "vy": 0.0, "vyaw": 0.0, "seconds": 0.12})
+            )
+            .await
+            .is_ok()
+        );
     }
 }

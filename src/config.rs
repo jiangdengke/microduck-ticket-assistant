@@ -351,6 +351,7 @@ impl Default for LoungeConfig {
 #[serde(default)]
 pub struct RobotConfig {
     pub enabled: bool,
+    pub default_mode: String,
     pub socket_path: String,
     pub padd_input_dir: String,
     pub padd_mouth_dir: String,
@@ -400,6 +401,7 @@ impl Default for RobotConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            default_mode: "work".into(),
             socket_path: "/run/robotd.sock".into(),
             padd_input_dir: "/run/padd/ai-input".into(),
             padd_mouth_dir: "/run/padd/ai-mouth".into(),
@@ -427,7 +429,7 @@ impl Default for RobotConfig {
             chat_react_cooldown_s: 6.0,
             chat_react_min_chars: 3,
             chat_reply_enabled: true,
-            chat_wake_required: true,
+            chat_wake_required: false,
             chat_window_s: 25.0,
             wake_ack_text: "在呢！".into(),
             context_turns: 6,
@@ -664,6 +666,7 @@ fn apply_env_overrides(cfg: &mut AppConfig, env: &EnvLookup) {
         env.f64("LOUNGE_WALK_SPEED", cfg.lounge.walk_speed_m_per_min);
 
     cfg.robot.enabled = env.bool("ROBOT_ENABLED", cfg.robot.enabled);
+    cfg.robot.default_mode = env.string("ROBOT_DEFAULT_MODE", cfg.robot.default_mode.clone());
     cfg.robot.socket_path = env.string("ROBOT_SOCKET_PATH", cfg.robot.socket_path.clone());
     cfg.robot.padd_input_dir = env.string("ROBOT_PADD_INPUT_DIR", cfg.robot.padd_input_dir.clone());
     cfg.robot.padd_mouth_dir = env.string("ROBOT_PADD_MOUTH_DIR", cfg.robot.padd_mouth_dir.clone());

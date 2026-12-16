@@ -30,12 +30,12 @@ use crate::hardware::{
 use crate::lounge::{LoungeDistanceCatalog, extract_gate_from_text};
 use crate::robot::{
     ActionExecutionRecord, ActionRouter, BailianActionRouter, CUSTOM_ACTIONS, ConversationTurn,
-    OnTrackComplete, RobotActionGate, RobotError, RouteDecision, SequenceStep, TrackMode,
-    TrackOutcome, VisualTracker, contains_wake_word, find_custom_action,
-    has_explicit_robot_command_hint, is_asr_noise_or_meta, is_pure_wake_call,
-    is_wake_or_noise_only, match_dismiss_chat_phrase, match_fast_robot_command,
-    match_followup_robot_command, match_instant_relax_phrase, match_stop_tracking_phrase,
-    match_voice_enable_phrase,
+    OnTrackComplete, RobotActionGate, RobotError, RobotMode, RouteDecision, SequenceStep,
+    TrackMode, TrackOutcome, VisualTracker, WORK_MODE_ALLOWED_TOOLS, WORK_MODE_BLOCKED_TOOLS,
+    contains_wake_word, find_custom_action, has_explicit_robot_command_hint, is_asr_noise_or_meta,
+    is_pure_wake_call, is_wake_or_noise_only, match_dismiss_chat_phrase, match_fast_robot_command,
+    match_followup_robot_command, match_instant_relax_phrase, match_mode_switch_phrase,
+    match_stop_tracking_phrase, match_voice_enable_phrase,
 };
 use crate::tts::{AudioFormat, TTSAudio, TTSEngine, TTSOptions, build_tts_engine};
 
@@ -99,6 +99,9 @@ fn effective_chat_chars(text: &str) -> usize {
 }
 
 fn format_denied_speech(reason: &str, allow_voice_enable: bool) -> &'static str {
+    if reason.contains("当前处于工作模式") {
+        return "我现在是工作模式不能乱走动，说切换休闲模式就可以啦。";
+    }
     if reason.contains("尚未回 HOME")
         || reason.contains("舵机力矩")
         || reason.contains("运动策略")
@@ -118,6 +121,15 @@ fn format_denied_speech(reason: &str, allow_voice_enable: bool) -> &'static str 
         "我正在做上一个动作，请稍等一下。"
     } else {
         "这个动作暂时无法执行。"
+    }
+}
+
+fn format_mode_switch_speech(mode: RobotMode, changed: bool) -> &'static str {
+    match (mode, changed) {
+        (RobotMode::Work, true) => "已切换到工作模式，现在只做抬头、表情和查机票，不会乱走动啦。",
+        (RobotMode::Work, false) => "我现在已经是工作模式啦。",
+        (RobotMode::Leisure, true) => "已切换到休闲模式，走动、跟随和大动作全部解锁啦！",
+        (RobotMode::Leisure, false) => "我现在已经是休闲模式啦。",
     }
 }
 
@@ -451,8 +463,11 @@ impl TicketAssistantPipeline {
         let robot_summary = match &self.robot_gate {
             Some(gate) => {
                 let cat = gate.catalog();
+                let mode = gate.mode();
                 json!({
                     "enabled": true,
+                    "mode": mode.as_str(),
+                    "mode_label": mode.label(),
                     "router_enabled": self.action_router.is_some(),
                     "router_model": self.action_router.as_ref().map(|r| r.model_name()).unwrap_or("disabled"),
                     "expressions_count": cat.expressions.len(),
@@ -468,6 +483,8 @@ impl TicketAssistantPipeline {
             }
             None => json!({
                 "enabled": false,
+                "mode": "disabled",
+                "mode_label": "未启用",
                 "router_enabled": false,
                 "router_model": "disabled",
                 "expressions_count": 0,
@@ -559,8 +576,12 @@ impl TicketAssistantPipeline {
             (s.last_action.clone(), s.last_action_at)
         };
         let chat_rem = self.chat_window_remaining_s();
+        let mode = gate.mode();
         json!({
             "enabled": true,
+            "mode": mode.as_str(),
+            "mode_label": mode.label(),
+            "default_mode": self.config.robot.default_mode,
             "router_enabled": self.action_router.is_some(),
             "router_model": self.action_router.as_ref().map(|r| r.model_name()).unwrap_or("disabled"),
             "chat_wake_required": self.config.robot.chat_wake_required,
@@ -578,6 +599,87 @@ impl TicketAssistantPipeline {
                 None
             },
         })
+    }
+
+    pub fn robot_mode(&self) -> Option<RobotMode> {
+        self.robot_gate.as_ref().map(|g| g.mode())
+    }
+
+    pub fn robot_mode_info(&self) -> Value {
+        let Some(gate) = &self.robot_gate else {
+            return json!({
+                "ok": false,
+                "enabled": false,
+                "error": "机器人动作模块未启用"
+            });
+        };
+        let mode = gate.mode();
+        json!({
+            "ok": true,
+            "enabled": true,
+            "mode": mode.as_str(),
+            "label": mode.label(),
+            "default_mode": self.config.robot.default_mode,
+            "work_allowed_tools": WORK_MODE_ALLOWED_TOOLS,
+            "work_blocked_tools": WORK_MODE_BLOCKED_TOOLS,
+        })
+    }
+
+    pub async fn set_robot_mode(&self, mode: RobotMode) -> Result<Value, RobotError> {
+        let Some(gate) = &self.robot_gate else {
+            return Err(RobotError::Transport("机器人动作模块未启用".into()));
+        };
+        let prev = gate.set_mode(mode);
+        let mut stopped_tracking = false;
+        if mode == RobotMode::Work {
+            gate.cancel_active_sequence();
+            if let Some(t) = &self.visual_tracker
+                && t.is_active()
+            {
+                let active_track = t.status().mode;
+                if active_track.is_some_and(|tm| !mode.is_track_mode_allowed(tm)) {
+                    self.stop_visual_tracking("切换至工作模式自动停止移动追踪")
+                        .await;
+                    stopped_tracking = true;
+                }
+            }
+        }
+        let changed = prev != mode;
+        let rec = ActionExecutionRecord {
+            tool: "set_robot_mode".into(),
+            arguments: json!({
+                "mode": mode.as_str(),
+                "previous_mode": prev.as_str(),
+                "changed": changed,
+                "stopped_tracking": stopped_tracking,
+            }),
+            accepted: true,
+            status: if changed {
+                "mode_changed"
+            } else {
+                "already_in_mode"
+            }
+            .into(),
+            message: if changed {
+                format!("已切换至{}", mode.label())
+            } else {
+                format!("当前已处于{}", mode.label())
+            },
+            audible: false,
+        };
+        if let Ok(mut s) = self.state.lock() {
+            s.last_action = Some(rec.clone());
+            s.last_action_at = unix_now_f64();
+        }
+        Ok(json!({
+            "ok": true,
+            "mode": mode.as_str(),
+            "label": mode.label(),
+            "previous_mode": prev.as_str(),
+            "changed": changed,
+            "stopped_tracking": stopped_tracking,
+            "execution": rec,
+        }))
     }
 
     pub fn is_tracking_active(&self) -> bool {
@@ -678,6 +780,41 @@ impl TicketAssistantPipeline {
         let Some(gate) = &self.robot_gate else {
             return Err(RobotError::Transport("机器人动作模块未启用".into()));
         };
+        if tool == "set_robot_mode" {
+            let raw_mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| RobotError::Denied("缺少 mode 参数（可选 work 或 leisure）".into()))?;
+            let target = RobotMode::from_str_loose(raw_mode).ok_or_else(|| {
+                RobotError::Denied(format!("无效模式：{raw_mode}（可选 work 或 leisure）"))
+            })?;
+            let payload = self.set_robot_mode(target).await?;
+            let rec: ActionExecutionRecord = serde_json::from_value(payload["execution"].clone())
+                .unwrap_or_else(|_| ActionExecutionRecord {
+                    tool: "set_robot_mode".into(),
+                    arguments: json!({ "mode": target.as_str() }),
+                    accepted: true,
+                    status: "mode_changed".into(),
+                    message: format!("已切换至{}", target.label()),
+                    audible: false,
+                });
+            return Ok(rec);
+        }
+        if let Err(e) = gate.check_tool_allowed(tool, args) {
+            if let Ok(mut s) = self.state.lock() {
+                s.last_action = Some(ActionExecutionRecord {
+                    tool: tool.to_owned(),
+                    arguments: args.clone(),
+                    accepted: false,
+                    status: "denied".into(),
+                    message: e.to_string(),
+                    audible: false,
+                });
+                s.last_action_at = unix_now_f64();
+                s.last_error = e.to_string();
+            }
+            return Err(e);
+        }
         if let Some(t) = &self.visual_tracker
             && t.is_active()
         {
@@ -886,6 +1023,33 @@ impl TicketAssistantPipeline {
             return Ok(resp);
         }
 
+        if let Some(target_mode) = match_mode_switch_phrase(cleaned) {
+            let mut resp = json!({
+                "ok": true,
+                "text": cleaned,
+                "fast_path": true,
+                "decision": "robot_action",
+                "tool": "set_robot_mode",
+                "arguments": { "mode": target_mode.as_str() },
+                "executed": false,
+            });
+            if execute {
+                match self.set_robot_mode(target_mode).await {
+                    Ok(info) => {
+                        resp["executed"] = json!(true);
+                        resp["mode"] = info["mode"].clone();
+                        resp["label"] = info["label"].clone();
+                        resp["execution"] = info["execution"].clone();
+                    }
+                    Err(e) => {
+                        resp["ok"] = json!(false);
+                        resp["error"] = json!(e.to_string());
+                    }
+                }
+            }
+            return Ok(resp);
+        }
+
         if is_wake_or_noise_only(cleaned) {
             return Ok(json!({
                 "ok": true,
@@ -1000,7 +1164,7 @@ impl TicketAssistantPipeline {
 
         let history = self.recent_turns();
         let decision = router
-            .route_with_history(cleaned, &catalog, gate.head_rad(), &history)
+            .route_with_mode(cleaned, &catalog, gate.head_rad(), &history, true, gate.mode())
             .await
             .map_err(|e| e.to_string())?;
         match decision {
@@ -1081,6 +1245,7 @@ impl TicketAssistantPipeline {
                         "reply_and_react" => {
                             self.execute_reply_and_react(gate, cleaned, &arguments).await
                         }
+                        "set_robot_mode" => self.execute_robot_tool(&tool, &arguments).await,
                         _ => self.execute_robot_tool(&tool, &arguments).await,
                     };
                     match exec_res {
@@ -1881,6 +2046,32 @@ impl TicketAssistantPipeline {
             }
             return;
         }
+        if tool == "set_robot_mode" {
+            let raw_mode = arguments
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let Some(target_mode) = RobotMode::from_str_loose(raw_mode) else {
+                warn!("大模型返回无效模式参数: {raw_mode:?}");
+                return;
+            };
+            match self.set_robot_mode(target_mode).await {
+                Ok(info) => {
+                    let changed = info
+                        .get("changed")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let speech = format_mode_switch_speech(target_mode, changed);
+                    info!("语音触发模式切换完成: {} ({})", target_mode.label(), target_mode.as_str());
+                    self.record_turn(transcript, speech);
+                    let _ = self.speak_text(speech).await;
+                }
+                Err(e) => {
+                    warn!("语音触发模式切换失败: {e}");
+                }
+            }
+            return;
+        }
         if matches!(tool, "start_eye_tracking" | "come_to_me" | "follow_me") {
             let mode = match tool {
                 "come_to_me" => TrackMode::ComeToMe,
@@ -2054,6 +2245,41 @@ impl TicketAssistantPipeline {
                         let _ = self.speak_text("已卸力放松。").await;
                     }
                     Err(e) => warn!("语音即时卸力失败: {e}"),
+                }
+                return;
+            }
+            // 0ms fast-path voice mode switch (Work <-> Leisure), works even while tracking/walking
+            if self.robot_gate.is_some()
+                && let Some(target_mode) = match_mode_switch_phrase(&transcript)
+            {
+                info!(
+                    "语音命中 0ms 模式切换口令 ({}ms): {:?} -> {} ({})",
+                    asr_res.latency_ms,
+                    transcript,
+                    target_mode.label(),
+                    target_mode.as_str()
+                );
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.last_transcript = transcript.clone();
+                    s.last_keyword = format!("robot:set_robot_mode:{}", target_mode.as_str());
+                    s.last_transcript_at = unix_now_f64();
+                }
+                if let Some(h) = cue_handle {
+                    let _ = tokio::time::timeout(Duration::from_millis(800), h).await;
+                }
+                match self.set_robot_mode(target_mode).await {
+                    Ok(info) => {
+                        let changed = info
+                            .get("changed")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let speech = format_mode_switch_speech(target_mode, changed);
+                        self.record_turn(&transcript, speech);
+                        let _ = self.speak_text(speech).await;
+                        self.refresh_chat_window();
+                    }
+                    Err(e) => warn!("语音切换模式失败: {e}"),
                 }
                 return;
             }
@@ -2241,7 +2467,14 @@ impl TicketAssistantPipeline {
                 let catalog = gate.catalog();
                 let history = self.recent_turns();
                 match router
-                    .route_with_context(&transcript, &catalog, gate.head_rad(), &history, allow_chat)
+                    .route_with_mode(
+                        &transcript,
+                        &catalog,
+                        gate.head_rad(),
+                        &history,
+                        allow_chat,
+                        gate.mode(),
+                    )
                     .await
                 {
                     Ok(RouteDecision::StaySilent { latency_ms }) => {
@@ -2305,6 +2538,7 @@ impl TicketAssistantPipeline {
                                     | "come_to_me"
                                     | "start_eye_tracking"
                                     | "enable_robot"
+                                    | "set_robot_mode"
                             )
                         {
                             self.refresh_chat_window();

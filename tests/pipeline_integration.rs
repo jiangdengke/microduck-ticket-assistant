@@ -776,6 +776,7 @@ async fn test_voice_llm_robot_actions_echo_suppression_safety_and_http() {
     cfg.tts.provider = "mock".into();
     cfg.asr.keyword_required = true;
     cfg.robot.enabled = true;
+    cfg.robot.default_mode = "leisure".into();
     cfg.robot.padd_lease_enabled = false;
     cfg.robot.speak_on_denied = true;
 
@@ -1383,6 +1384,7 @@ async fn test_fast_path_wake_filter_and_pending_voice_queue() {
     cfg.tts.provider = "mock".into();
     cfg.asr.keyword_required = true;
     cfg.robot.enabled = true;
+    cfg.robot.default_mode = "leisure".into();
     cfg.robot.padd_lease_enabled = false;
 
     let mic = Arc::new(FakeMic::new());
@@ -1637,5 +1639,256 @@ async fn test_reply_and_react_wake_ack_meta_filter_and_multi_turn_history() {
     assert_eq!(*router.seen_history_lens.lock().unwrap(), vec![1, 2]);
     assert_eq!(spk.played.lock().unwrap().len(), 3);
 
+    pipeline.stop().await;
+}
+
+#[tokio::test]
+async fn test_work_and_leisure_mode_isolation_voice_and_http() {
+    struct CapturingTTS {
+        spoken: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl TTSEngine for CapturingTTS {
+        fn name(&self) -> &str {
+            "capturing_tts"
+        }
+        async fn synthesize(&self, text: &str) -> Result<TTSAudio, TTSError> {
+            self.spoken.lock().unwrap().push(text.to_owned());
+            Ok(TTSAudio {
+                data: pcm16_to_wav(&[0u8; 32], 16000, 1),
+                format: AudioFormat::Wav,
+                sample_rate: 16000,
+                channels: 1,
+            })
+        }
+    }
+
+    let mut cfg = AppConfig {
+        announce_before_scan: false,
+        voice_ack_cue_enabled: false,
+        trigger_cooldown_s: 0.0,
+        ..Default::default()
+    };
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.asr.keyword_required = true;
+    cfg.robot.enabled = true;
+    cfg.robot.padd_lease_enabled = false;
+    cfg.robot.speak_on_denied = true;
+    cfg.robot.listening_head_up_enabled = false;
+    cfg.robot.wake_ack_text = String::new();
+
+    let mic = Arc::new(FakeMic::new());
+    let cam = Arc::new(FakeCamera::new());
+    let spk = Arc::new(FakeSpeaker::new());
+    let rec = Arc::new(CustomRecognizer {
+        gate: "414".into(),
+        flight: "CA1502".into(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let asr = Arc::new(FakeASR {
+        texts: Mutex::new(VecDeque::from([
+            "往前走两步".into(),
+            "跟着我".into(),
+            "切换休闲模式".into(),
+            "切换工作模式".into(),
+        ])),
+    });
+    let tts = Arc::new(CapturingTTS {
+        spoken: Mutex::new(Vec::new()),
+    });
+    let rpc = Arc::new(MockRobotRpc::new(true));
+    let gate = Arc::new(RobotActionGate::with_rpc(cfg.robot.clone(), rpc.clone()));
+    let router = Arc::new(FakeActionRouter::new());
+
+    let pipeline = TicketAssistantPipeline::with_robot_components(
+        cfg.clone(),
+        mic,
+        cam,
+        spk,
+        rec,
+        Some(asr),
+        tts.clone(),
+        Some(gate),
+        Some(router.clone()),
+    );
+    pipeline.start(true).await.unwrap();
+
+    let mut server = ControlHTTPServer::start(&cfg.server, pipeline.clone())
+        .await
+        .unwrap();
+    let addr = server.bound_address();
+    let base = format!("http://{}:{}", addr.ip(), addr.port());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1) Boots safely in Work Mode
+    let mode_get: Value = client
+        .get(format!("{base}/robot/mode"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mode_get["ok"], true);
+    assert_eq!(mode_get["mode"], "work");
+    assert_eq!(mode_get["label"], "工作模式");
+    assert_eq!(pipeline.status()["robot"]["mode"], "work");
+    assert_eq!(pipeline.robot_status().await["mode"], "work");
+
+    let seg = SpeechSegment {
+        pcm16: vec![0, 0],
+        wav_bytes: b"RIFFwav".to_vec(),
+        sample_rate: 16000,
+        channels: 1,
+        duration_s: 0.8,
+        peak_dbfs: -20.0,
+        rms_dbfs: -25.0,
+        captured_at: 1.0,
+    };
+
+    // 2) Voice "往前走两步" & "跟着我" in Work Mode -> blocked with polite reminder, ZERO robot.move
+    pipeline.handle_voice_segment(seg.clone()).await;
+    pipeline.handle_voice_segment(seg.clone()).await;
+    {
+        let spoken = tts.spoken.lock().unwrap();
+        assert_eq!(spoken.len(), 2);
+        assert!(spoken[0].contains("工作模式") && spoken[0].contains("切换休闲模式"));
+        assert!(spoken[1].contains("工作模式") && spoken[1].contains("切换休闲模式"));
+    }
+    assert!(
+        !rpc.calls.lock().unwrap().iter().any(|(m, _)| m == "robot.move"),
+        "Work Mode must never send robot.move"
+    );
+    assert!(!pipeline.is_tracking_active());
+
+    // 3) HTTP Leisure actions/sequences/tracking return 409 Conflict in Work Mode
+    for (path, body) in [
+        (
+            "/robot/action",
+            json!({"tool": "walk_short", "arguments": {"vx": 0.2, "vy": 0.0, "vyaw": 0.0, "seconds": 0.2}}),
+        ),
+        (
+            "/robot/action",
+            json!({"tool": "perform_skill", "arguments": {"skill": "roulade"}}),
+        ),
+        (
+            "/robot/action",
+            json!({"tool": "perform_custom_action", "arguments": {"action": "dance_wiggle"}}),
+        ),
+        (
+            "/robot/sequence",
+            json!({"steps": [{"tool": "express_emotion", "arguments": {"emotion": "yes"}}, {"tool": "sit_down", "arguments": {}}]}),
+        ),
+        ("/robot/track/start", json!({"mode": "follow"})),
+    ] {
+        let resp = client
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::CONFLICT,
+            "expected 409 for {path} ({body}) in Work Mode"
+        );
+    }
+
+    // 4) Neck-and-above HTTP actions succeed in Work Mode
+    for (path, body) in [
+        (
+            "/robot/action",
+            json!({"tool": "head_pose", "arguments": {"head_pitch": -0.6}}),
+        ),
+        (
+            "/robot/action",
+            json!({"tool": "express_emotion", "arguments": {"emotion": "yes"}}),
+        ),
+        (
+            "/robot/action",
+            json!({"tool": "mouth_pose", "arguments": {"open": 0.5}}),
+        ),
+        (
+            "/robot/sequence",
+            json!({"steps": [{"tool": "express_emotion", "arguments": {"emotion": "yes"}}, {"tool": "wait", "arguments": {"seconds": 0.1}}]}),
+        ),
+    ] {
+        let resp = client
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "expected 200 for neck-and-above {path} ({body}) in Work Mode"
+        );
+    }
+
+    // 5) Voice "切换休闲模式" -> 0ms switch (zero LLM calls!) & unlocks walk_short
+    pipeline.handle_voice_segment(seg.clone()).await;
+    assert_eq!(router.seen.lock().unwrap().len(), 0);
+    assert_eq!(pipeline.robot_status().await["mode"], "leisure");
+    {
+        let spoken = tts.spoken.lock().unwrap();
+        assert!(spoken.last().unwrap().contains("已切换到休闲模式"));
+    }
+
+    let walk_ok = client
+        .post(format!("{base}/robot/action"))
+        .json(&json!({"tool": "walk_short", "arguments": {"vx": 0.15, "vy": 0.0, "vyaw": 0.0, "seconds": 0.12}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(walk_ok.status(), reqwest::StatusCode::OK);
+    assert!(rpc.calls.lock().unwrap().iter().any(|(m, _)| m == "robot.move"));
+
+    // 6) Voice "切换工作模式" & HTTP POST /robot/mode round-trip + dry-run voice-route
+    pipeline.handle_voice_segment(seg).await;
+    assert_eq!(pipeline.robot_status().await["mode"], "work");
+
+    let mode_set: Value = client
+        .post(format!("{base}/robot/mode"))
+        .json(&json!({"mode": "leisure"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mode_set["ok"], true);
+    assert_eq!(mode_set["mode"], "leisure");
+    assert_eq!(mode_set["changed"], true);
+
+    let mode_back: Value = client
+        .post(format!("{base}/robot/mode"))
+        .json(&json!({"mode": "work"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mode_back["ok"], true);
+    assert_eq!(mode_back["mode"], "work");
+    assert_eq!(mode_back["changed"], true);
+
+    let route_mode: Value = client
+        .post(format!("{base}/robot/voice-route"))
+        .json(&json!({"text": "进入休闲模式", "execute": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(route_mode["ok"], true);
+    assert_eq!(route_mode["fast_path"], true);
+    assert_eq!(route_mode["tool"], "set_robot_mode");
+    assert_eq!(route_mode["arguments"]["mode"], "leisure");
+
+    server.stop().await;
     pipeline.stop().await;
 }

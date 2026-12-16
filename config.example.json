@@ -81,6 +81,7 @@
   },
   "robot": {
     "enabled": true,
+    "default_mode": "work",
     "socket_path": "/run/robotd.sock",
     "padd_input_dir": "/run/padd/ai-input",
     "padd_mouth_dir": "/run/padd/ai-mouth",
@@ -107,7 +108,7 @@
     "chat_react_cooldown_s": 6.0,
     "chat_react_min_chars": 3,
     "chat_reply_enabled": true,
-    "chat_wake_required": true,
+    "chat_wake_required": false,
     "chat_window_s": 25.0,
     "wake_ack_text": "在呢！",
     "context_turns": 6,

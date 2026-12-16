@@ -18,11 +18,14 @@
    - `404 Not Found`：尚无可用资源（如 `/audio/latest` 尚未录到语音）
    - `409 Conflict`：动作被安全闸门拦截（例如未使能、正在执行其他动作、参数越界）
    - `500 / 503`：底层 `robotd` / 相机 / TTS 服务暂不可用
-3. **运动前置条件**：所有会驱动舵机的动作、连招与视觉追踪接口都要求鸭子已使能（`GET /robot/status` 返回 `readiness.motion_ready == true`）。未使能时可先调用 `POST /robot/enable`。
-4. **安全与急停**：
+3. **工作模式 / 休闲模式分级安全边界**：
+   - 开机默认处于 **工作模式（`work`）**：仅允许脖子以上动作（`express_emotion` / `chat_react` / `head_pose` / `head_expression` / `mouth_pose` / `start_eye_tracking`）、查机票、口语对话、使能/卸力及模式切换；任何走动、转向、跟随、过来找我、坐站、全身技能或自定义编排动作都会被安全闸门拦截并返回 `409 Conflict`（语音触发时会礼貌提示切换休闲模式）。
+   - 说 **「切换休闲模式」** 或调用 `POST /robot/mode {"mode":"leisure"}` 解锁全部下肢与全身大动作；切回 `work` 时会自动停止正在运行的 `ComeToMe` / `FollowMe` 或行走动作。
+4. **运动前置条件**：所有会驱动舵机的动作、连招与视觉追踪接口都要求鸭子已使能（`GET /robot/status` 返回 `readiness.motion_ready == true`）。未使能时可先调用 `POST /robot/enable`。
+5. **安全与急停**：
    - 任意时刻调用 `POST /robot/relax` 可立刻中断当前连招并切断全部舵机力矩。
    - 物理手柄优先级始终高于 HTTP/AI 控制，操作手柄会立即接管并终止正在执行的 AI 动作。
-5. **跨域说明**：当前未开启浏览器 CORS 响应头，推荐由后端服务、脚本或 Postman/curl 调用；如需前端浏览器直连，可按需开启 CORS。
+6. **跨域说明**：当前未开启浏览器 CORS 响应头，推荐由后端服务、脚本或 Postman/curl 调用；如需前端浏览器直连，可按需开启 CORS。
 
 ---
 
@@ -35,7 +38,9 @@
 | 语音录音 | `GET /audio/latest` | 获取最近一次 VAD 捕获到的音频段（`audio/wav`） |
 | 语音播报 | `POST /speak` | 文字转语音并在鸭子扬声器播报（默认微软 Edge-TTS，已使能时自动张嘴对口型） |
 | 机票识别 | `POST /trigger` | 手动触发一次拍照、机票视觉识别、休息室测距并语音播报 |
-| 机器人状态 | `GET /robot/status` | 查询就绪度、电量、CPU 温度、动作目录、追踪状态与 25s 对话窗口状态 |
+| 机器人状态 | `GET /robot/status` | 查询运行模式、就绪度、电量、CPU 温度、动作目录、追踪状态与对话窗口状态 |
+| 运行模式查询 | `GET /robot/mode` | 查询当前处于工作模式（`work`）还是休闲模式（`leisure`）及允许/拦截工具清单 |
+| 运行模式切换 | `POST /robot/mode` | 切换工作模式（`work`）与休闲模式（`leisure`）；切回 `work` 自动停步并停止跟随 |
 | 免手柄使能 | `POST /robot/enable` | 执行两步上力使能（`robot.init` 回 HOME + `robot.enable` 启动平衡策略） |
 | 单步回零 | `POST /robot/home` | 仅执行 `robot.init` 上力归位 HOME |
 | 紧急卸力 | `POST /robot/relax` | 立即取消连招并切断全部舵机力矩（进入安全软态） |
@@ -96,6 +101,7 @@ curl "$DUCK/robot/status"
 ```
 
 关键返回字段：
+- `mode` / `mode_label`：当前运行模式（`"work"` / `"工作模式"` 或 `"leisure"` / `"休闲模式"`）
 - `readiness.motion_ready`：是否已使能可执行动作
 - `readiness.sitting`：当前是否坐姿
 - `readiness.battery_percent` / `readiness.cpu_temp_c`：电量与 CPU 温度
@@ -103,7 +109,24 @@ curl "$DUCK/robot/status"
 - `catalog` / `custom_actions`：板端实际已加载的官方表情、身体技能、头部轴限位与自定义编排清单
 - `tracker`：当前视觉追踪实时状态
 
-### 5. 使能 / 回 HOME / 紧急卸力
+### 5. 工作 / 休闲模式查询与切换：`GET/POST /robot/mode`
+
+```bash
+# 查询当前模式与工作模式白名单/黑名单
+curl "$DUCK/robot/mode"
+
+# 切换到休闲模式（解锁行走、转向、跟随、坐站、翻滚与自定义动作）
+curl -X POST "$DUCK/robot/mode" \
+  -H "Content-Type: application/json" \
+  -d '{"mode": "leisure"}'
+
+# 切回工作模式（仅限抬头、表情、张嘴、原地眼神追踪、对话与查机票；自动停止移动追踪）
+curl -X POST "$DUCK/robot/mode" \
+  -H "Content-Type: application/json" \
+  -d '{"mode": "work"}'
+```
+
+### 6. 使能 / 回 HOME / 紧急卸力
 
 ```bash
 # 完整两步使能（耗时约 2~4 秒，站稳后返回）
@@ -116,7 +139,7 @@ curl -X POST "$DUCK/robot/home"
 curl -X POST "$DUCK/robot/relax"
 ```
 
-### 6. 单步动作：`POST /robot/action`
+### 7. 单步动作：`POST /robot/action`
 
 统一请求格式：
 ```json
@@ -127,7 +150,7 @@ curl -X POST "$DUCK/robot/relax"
 ```
 完整 `tool` 清单与参数规范见下方 **第四节**。
 
-### 7. 多步连招：`POST /robot/sequence`
+### 8. 多步连招：`POST /robot/sequence`
 
 - `steps`：1~8 个动作对象数组，每个元素为 `{"tool": "...", "arguments": {...}}`。
 - 允许放入连招的 `tool`：`express_emotion`、`perform_skill`、`perform_custom_action`、`sit_down`、`stand_up`、`walk_short`、`stop_moving`、`head_pose`、`head_expression`、`body_pose`、`mouth_pose`、`wait`。
@@ -146,7 +169,7 @@ curl -X POST "$DUCK/robot/sequence" \
   }'
 ```
 
-### 8. 自然语言意图路由：`POST /robot/voice-route`
+### 9. 自然语言意图路由：`POST /robot/voice-route`
 
 - `text`（必填）：中文口令
 - `execute`（bool，默认 `false`）：`false` 仅返回路由决策预览；`true` 直接执行动作或开口回复
@@ -163,7 +186,7 @@ curl -X POST "$DUCK/robot/voice-route" \
   -d '{"text": "向右转", "execute": true}'
 ```
 
-### 9. 视觉追踪与持续跟随：`/robot/track/*`
+### 10. 视觉追踪与持续跟随：`/robot/track/*`
 
 `mode` 可选值：
 - `eye`（别名 `eye_track` / `gaze` / `look`）：眼神追踪，原地不动脚，头颈平滑盯住人脸
